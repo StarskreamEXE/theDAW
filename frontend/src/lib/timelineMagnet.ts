@@ -9,8 +9,13 @@
  *
  * This adds the other half: the clip's leading AND trailing edge magnetise to
  * the edges of every other clip, the playhead, markers and the loop region.
- * Nearest candidate wins outright, grid included, so magnetism never drags a
- * clip further than the grid would have — it only ever offers a closer answer.
+ * A cue in reach WINS over the grid; the grid is only the fallback for a drag
+ * that is nowhere near one. Letting the grid compete as just another candidate
+ * (nearest of all wins) looked right but broke object-snap outright: a fine
+ * division lands a line every 0.125 s at 1/16 / 120 BPM, so the nearest line is
+ * always within 0.0625 s of the pointer — nearer than the edge being aimed at
+ * on essentially every frame — and the grid swallowed every clip-to-clip and
+ * playhead snap, so "line these two up" never worked.
  *
  * Pure — no React, no store, no DOM — so the test runs under plain node.
  */
@@ -52,9 +57,10 @@ export function magnetTargetsFor(
  * butt up flush against the one before it.
  *
  * `gridStart` is what the grid snap would have returned, or null when snap is
- * off. It competes as just another candidate, so whichever is closest to where
- * the pointer actually is wins. With no candidate inside `toleranceSec`, the
- * grid answer stands (or the raw position, snap off).
+ * off. It is the FALLBACK, not a competitor: whenever a real target (a clip
+ * edge, the playhead, a marker, the loop) sits within `toleranceSec` of the
+ * pointer the nearest one wins, and the grid decides the landing only when
+ * nothing else is in reach (or the raw position, snap off).
  */
 export function magnetStart(
   desiredStart: number,
@@ -64,12 +70,16 @@ export function magnetStart(
   gridStart: number | null,
 ): number {
   const fallback = gridStart ?? desiredStart;
-  if (!(toleranceSec > 0)) return fallback;
+  if (!(toleranceSec > 0)) return Math.max(0, fallback);
 
-  let best = fallback;
-  // The grid only wins by being closer than an edge, so it starts out at its
-  // real distance rather than at infinity.
-  let bestDelta = gridStart === null ? Infinity : Math.abs(gridStart - desiredStart);
+  // Only real cues compete here — the grid is held back as the fallback below.
+  // The search starts at infinity so the FIRST cue in range takes it, rather
+  // than having to out-distance a grid line that at a fine division (a 1/16 at
+  // 120 BPM is every 0.125 s) is almost always nearer the pointer than the edge
+  // being aimed at. That "nearest of all, grid included" rule is exactly what
+  // made clip-to-clip and playhead snap never fire.
+  let best: number | null = null;
+  let bestDelta = Infinity;
 
   const offer = (candidateStart: number) => {
     if (candidateStart < 0) return;
@@ -77,7 +87,7 @@ export function magnetStart(
     if (delta > toleranceSec) return;
     // Ties go to the earlier candidate so a drag is never ambiguous between two
     // equidistant edges — the same gesture always lands the same way.
-    if (delta < bestDelta || (delta === bestDelta && candidateStart < best)) {
+    if (delta < bestDelta || (delta === bestDelta && (best === null || candidateStart < best))) {
       best = candidateStart;
       bestDelta = delta;
     }
@@ -91,5 +101,6 @@ export function magnetStart(
     offer(t);
     offer(t - durationSec);
   }
-  return Math.max(0, best);
+  // A cue in range wins; otherwise the grid (or the raw drop, snap off) stands.
+  return Math.max(0, best ?? fallback);
 }
