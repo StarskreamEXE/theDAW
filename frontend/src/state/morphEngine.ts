@@ -1,3 +1,4 @@
+import { startRenderingWithVoid } from '../modules/void/runtime';
 /**
  * morphEngine — main-thread controller for the granular identity-bleed morph
  * (Phase M). Holds the AudioWorkletNode, loads donor A + host B from the library,
@@ -206,7 +207,7 @@ export const useMorphStore = create<MorphState>()((set, get) => ({
       },
     });
     n.connect(offline.destination);
-    const rendered = await offline.startRendering();
+    const rendered = await startRenderingWithVoid(offline);
     return encodeWav(rendered);
   },
 

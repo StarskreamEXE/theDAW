@@ -1,3 +1,5 @@
+import { bindVoidInstance } from '../modules/void/runtime';
+import { VOID_EFFECT } from '../modules/void/definition';
 /**
  * rackEffects — a real-time Web Audio insert-effect engine for the EDIT timeline.
  *
@@ -1943,6 +1945,7 @@ const makeAres: RackEffectFactory = (ctx, params) => {
 /* ── registry ──────────────────────────────────────────────────────────────── */
 
 export const RACK_EFFECTS: readonly RackEffectDef[] = [
+  VOID_EFFECT,
   {
     id: 'crossfeed',
     label: 'Headphone Crossfeed',
@@ -2747,6 +2750,7 @@ export function buildEffectChain(
           li = { effect: e.effect, inst, params: { ...e.params } };
         }
         instances.set(e.id, li);
+        bindVoidInstance(e.id, li.inst);
       } else {
         // A `vst3` entry has no definition to merge defaults from: its params
         // ARE the plugin's normalized parameter values (`p<index>`), and a

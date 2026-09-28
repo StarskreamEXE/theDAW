@@ -1,3 +1,4 @@
+import { startRenderingWithVoid } from '../modules/void/runtime';
 import { magentaFetch } from './magentaEngineClient';
 /**
  * Nodefi runner — drives a node graph to produce audio.
@@ -241,7 +242,7 @@ export function runGraph(
           src.connect(off.destination);
           src.start(0);
         }
-        let rendered = await off.startRendering();
+        let rendered = await startRenderingWithVoid(off);
         if (String(node.params.normalize ?? '1') === '1') rendered = normalizeBuffer(rendered);
         return encodeWav(rendered);
       }

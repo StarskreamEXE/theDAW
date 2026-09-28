@@ -1,3 +1,4 @@
+import { startRenderingWithVoid } from '../../modules/void/runtime';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Target,
@@ -318,7 +319,7 @@ const renderPatternBars = async (
       }
     }
   }
-  const rendered = await offline.startRendering();
+  const rendered = await startRenderingWithVoid(offline);
   return { blob: encodeWav(rendered), duration: rendered.duration };
 };
 

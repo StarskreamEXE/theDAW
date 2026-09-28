@@ -1,3 +1,4 @@
+import { startRenderingWithVoid } from '../modules/void/runtime';
 /**
  * SoundFont synthesis engine (SpessaSynth) — the sample/soundfont voice that
  * `midiSynth` delegates to when a soundfont instrument is active. When soundfonts
@@ -213,7 +214,7 @@ async function renderMidiToBlob(
     loopCount: 0,
   });
   await synth.isReady;
-  const out = await ctx.startRendering();
+  const out = await startRenderingWithVoid(ctx);
   const wav: unknown = audioBufferToWav(out);
   const blob = wav instanceof Blob ? wav : new Blob([wav as ArrayBuffer], { type: 'audio/wav' });
   return { blob, duration: out.duration };

@@ -1,0 +1,142 @@
+{
+  "crt-bezel.png": {
+    "source_box": [
+      24,
+      25,
+      400,
+      354
+    ],
+    "width": 376,
+    "height": 329,
+    "alpha": true
+  },
+  "button-on.png": {
+    "source_box": [
+      26,
+      382,
+      137,
+      449
+    ],
+    "width": 111,
+    "height": 67,
+    "alpha": true
+  },
+  "button-off.png": {
+    "source_box": [
+      153,
+      382,
+      265,
+      449
+    ],
+    "width": 112,
+    "height": 67,
+    "alpha": true
+  },
+  "pad-on.png": {
+    "source_box": [
+      23,
+      481,
+      154,
+      600
+    ],
+    "width": 131,
+    "height": 119,
+    "alpha": true
+  },
+  "pad-off.png": {
+    "source_box": [
+      626,
+      481,
+      758,
+      600
+    ],
+    "width": 132,
+    "height": 119,
+    "alpha": true
+  },
+  "knob.png": {
+    "source_box": [
+      812,
+      46,
+      977,
+      216
+    ],
+    "width": 165,
+    "height": 170,
+    "alpha": true
+  },
+  "knob-cap.png": {
+    "source_box": [
+      848,
+      82,
+      947,
+      181
+    ],
+    "width": 99,
+    "height": 99,
+    "alpha": true
+  },
+  "jack-empty.png": {
+    "source_box": [
+      30,
+      760,
+      139,
+      868
+    ],
+    "width": 109,
+    "height": 108,
+    "alpha": true
+  },
+  "jack-active.png": {
+    "source_box": [
+      295,
+      881,
+      403,
+      986
+    ],
+    "width": 108,
+    "height": 105,
+    "alpha": true
+  },
+  "toggle.png": {
+    "source_box": [
+      822,
+      240,
+      899,
+      337
+    ],
+    "width": 77,
+    "height": 97,
+    "alpha": true
+  },
+  "nameplate.png": {
+    "source_box": [
+      811,
+      558,
+      1056,
+      669
+    ],
+    "width": 245,
+    "height": 111,
+    "alpha": true
+  },
+  "plug.png": {
+    "source_box": [
+      578,
+      882,
+      724,
+      974
+    ],
+    "width": 146,
+    "height": 92,
+    "alpha": true,
+    "tip": [
+      8,
+      30
+    ],
+    "cable_anchor": [
+      131,
+      63
+    ]
+  }
+}

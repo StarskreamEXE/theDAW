@@ -1,3 +1,4 @@
+import { startRenderingWithVoid } from '../modules/void/runtime';
 /**
  * Shared MIDI → audio synthesis.
  *
@@ -144,7 +145,7 @@ const renderNotesBuiltin = async (
   for (const n of notes) {
     triggerActiveVoice(offline, offline.destination, n.midi, n.velocity, n.startSec, n.durationSec, 1, n.bend);
   }
-  const rendered = await offline.startRendering();
+  const rendered = await startRenderingWithVoid(offline);
   return { blob: encodeWavBlob(rendered), duration: rendered.duration };
 };
 

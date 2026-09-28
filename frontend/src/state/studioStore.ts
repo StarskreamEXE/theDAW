@@ -1,3 +1,5 @@
+import { startRenderingWithVoid } from '../modules/void/runtime';
+import { voidTailFrames } from '../modules/void/runtime';
 import { create } from 'zustand';
 import { useStatusBarStore } from './statusBarStore';
 import { logError, logInfo } from './logStore';
@@ -375,7 +377,7 @@ export const useStudioStore = create<StudioStoreState>()((set, get) => ({
       try {
         const ab = await file.arrayBuffer();
         const buf = await decodeCtx.decodeAudioData(ab.slice(0));
-        const offline = new OfflineAudioContext(2, buf.length, buf.sampleRate);
+        const offline = new OfflineAudioContext(2, buf.length + voidTailFrames(entries, buf.sampleRate), buf.sampleRate);
         if (entries.some((e) => e.effect === 'chop')) {
           try { await ensureChopModule(offline); } catch { /* falls back to passthrough */ }
         }
@@ -388,10 +390,11 @@ export const useStudioStore = create<StudioStoreState>()((set, get) => ({
         src.buffer = buf;
         src.connect(inGain);
         src.start(0);
-        const rendered = await offline.startRendering();
+        const rendered = await startRenderingWithVoid(offline);
         const wav = encodeWav(rendered);
         return new File([wav], 'chain-rack.wav', { type: 'audio/wav' });
       } catch (e) {
+        if (entries.some(e => e.effect === 'gantasmo_void')) throw e;
         logError('studio', `Rack bake failed (using prior result): ${e instanceof Error ? e.message : String(e)}`);
         return file;
       } finally {

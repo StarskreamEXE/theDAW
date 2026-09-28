@@ -1,0 +1,1390 @@
+{
+  "format": "gan",
+  "format_version": 1,
+  "thedaw_version": "0.1.0",
+  "id": "gantasmo_void",
+  "name": "VOID",
+  "description": "Patchable modulation/destruction control surface. Audio engine is supplied by the native theDAW rack integration.",
+  "version": "1.0.0",
+  "kind": "controller",
+  "entry_html": "index.html",
+  "author": "GANTASMO",
+  "company": "GANTASMO",
+  "canvas": {
+    "width": 1100,
+    "height": 2051
+  },
+  "audio_io": {
+    "input": {
+      "channels": 2,
+      "enabled": false
+    },
+    "output": {
+      "channels": 2,
+      "enabled": false
+    }
+  },
+  "params": [
+    {
+      "id": "power",
+      "name": "Power",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "mix",
+      "name": "Wet / dry",
+      "type": "float",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "output",
+      "name": "Output",
+      "type": "float",
+      "min": -36,
+      "max": 12,
+      "default": -6,
+      "unit": "dB"
+    },
+    {
+      "id": "pan",
+      "name": "Pan",
+      "type": "float",
+      "min": -1,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "cutoff",
+      "name": "Cutoff",
+      "type": "int",
+      "min": 20,
+      "max": 20000,
+      "default": 5000,
+      "unit": "Hz"
+    },
+    {
+      "id": "resonance",
+      "name": "Resonance",
+      "type": "float",
+      "min": 0.5,
+      "max": 12,
+      "default": 0.707,
+      "unit": "Q"
+    },
+    {
+      "id": "filterMode",
+      "name": "Filter type",
+      "type": "int",
+      "min": 0,
+      "max": 3,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "filterOn",
+      "name": "Filter",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "drive",
+      "name": "Drive",
+      "type": "float",
+      "min": 0,
+      "max": 36,
+      "default": 0,
+      "unit": "dB"
+    },
+    {
+      "id": "bits",
+      "name": "Bit depth",
+      "type": "float",
+      "min": 2,
+      "max": 16,
+      "default": 16,
+      "unit": "bit"
+    },
+    {
+      "id": "crushRate",
+      "name": "Sample rate",
+      "type": "int",
+      "min": 100,
+      "max": 48000,
+      "default": 48000,
+      "unit": "Hz"
+    },
+    {
+      "id": "delayTime",
+      "name": "Delay time",
+      "type": "float",
+      "min": 0.001,
+      "max": 2,
+      "default": 0.25,
+      "unit": "s"
+    },
+    {
+      "id": "feedback",
+      "name": "Feedback",
+      "type": "float",
+      "min": 0,
+      "max": 0.92,
+      "default": 0.25,
+      "unit": ""
+    },
+    {
+      "id": "delayMix",
+      "name": "Delay mix",
+      "type": "float",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "bpm",
+      "name": "Tempo",
+      "type": "float",
+      "min": 20,
+      "max": 300,
+      "default": 120,
+      "unit": "BPM"
+    },
+    {
+      "id": "clockRun",
+      "name": "Clock run",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "synthOn",
+      "name": "Synth voice",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "synthLevel",
+      "name": "Voice level",
+      "type": "float",
+      "min": 0,
+      "max": 1,
+      "default": 0.25,
+      "unit": ""
+    },
+    {
+      "id": "pitch",
+      "name": "Pitch",
+      "type": "float",
+      "min": -24,
+      "max": 24,
+      "default": 0,
+      "unit": "st"
+    },
+    {
+      "id": "shape",
+      "name": "Saw / pulse morph",
+      "type": "float",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "fm",
+      "name": "FM index",
+      "type": "float",
+      "min": 0,
+      "max": 8,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "fmRatio",
+      "name": "FM ratio",
+      "type": "float",
+      "min": 0.125,
+      "max": 8,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "attack",
+      "name": "Attack",
+      "type": "float",
+      "min": 0.001,
+      "max": 5,
+      "default": 0.01,
+      "unit": "s"
+    },
+    {
+      "id": "decay",
+      "name": "Decay",
+      "type": "float",
+      "min": 0.001,
+      "max": 5,
+      "default": 0.15,
+      "unit": "s"
+    },
+    {
+      "id": "sustain",
+      "name": "Sustain",
+      "type": "float",
+      "min": 0,
+      "max": 1,
+      "default": 0.7,
+      "unit": ""
+    },
+    {
+      "id": "release",
+      "name": "Release",
+      "type": "float",
+      "min": 0.005,
+      "max": 10,
+      "default": 0.3,
+      "unit": "s"
+    },
+    {
+      "id": "followerAttack",
+      "name": "Follow attack",
+      "type": "float",
+      "min": 0.001,
+      "max": 1,
+      "default": 0.008,
+      "unit": "s"
+    },
+    {
+      "id": "followerRelease",
+      "name": "Follow release",
+      "type": "float",
+      "min": 0.01,
+      "max": 3,
+      "default": 0.15,
+      "unit": "s"
+    },
+    {
+      "id": "followerGain",
+      "name": "Follow gain",
+      "type": "float",
+      "min": 0.1,
+      "max": 16,
+      "default": 2,
+      "unit": ""
+    },
+    {
+      "id": "lfo1Rate",
+      "name": "Rate",
+      "type": "float",
+      "min": 0.02,
+      "max": 30,
+      "default": 2,
+      "unit": "Hz"
+    },
+    {
+      "id": "lfo1Shape",
+      "name": "Shape",
+      "type": "int",
+      "min": 0,
+      "max": 4,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "lfo1Sync",
+      "name": "Tempo sync",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "lfo1Division",
+      "name": "Beats per cycle",
+      "type": "float",
+      "min": 0.0625,
+      "max": 16,
+      "default": 1,
+      "unit": "beats"
+    },
+    {
+      "id": "lfo1Phase",
+      "name": "Phase",
+      "type": "float",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "lfo2Rate",
+      "name": "Rate",
+      "type": "float",
+      "min": 0.02,
+      "max": 30,
+      "default": 0.3,
+      "unit": "Hz"
+    },
+    {
+      "id": "lfo2Shape",
+      "name": "Shape",
+      "type": "int",
+      "min": 0,
+      "max": 4,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "lfo2Sync",
+      "name": "Tempo sync",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "lfo2Division",
+      "name": "Beats per cycle",
+      "type": "float",
+      "min": 0.0625,
+      "max": 16,
+      "default": 1,
+      "unit": "beats"
+    },
+    {
+      "id": "lfo2Phase",
+      "name": "Phase",
+      "type": "float",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "seqDivision",
+      "name": "Beats per step",
+      "type": "float",
+      "min": 0.0625,
+      "max": 4,
+      "default": 0.25,
+      "unit": "beats"
+    },
+    {
+      "id": "seqSlew",
+      "name": "Slew",
+      "type": "float",
+      "min": 0,
+      "max": 1,
+      "default": 0.04,
+      "unit": "s"
+    },
+    {
+      "id": "step0",
+      "name": "Step 1",
+      "type": "float",
+      "min": -1,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "gate0",
+      "name": "Gate 1",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "step1",
+      "name": "Step 2",
+      "type": "float",
+      "min": -1,
+      "max": 1,
+      "default": 0.8,
+      "unit": ""
+    },
+    {
+      "id": "gate1",
+      "name": "Gate 2",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "step2",
+      "name": "Step 3",
+      "type": "float",
+      "min": -1,
+      "max": 1,
+      "default": -0.2,
+      "unit": ""
+    },
+    {
+      "id": "gate2",
+      "name": "Gate 3",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "step3",
+      "name": "Step 4",
+      "type": "float",
+      "min": -1,
+      "max": 1,
+      "default": 0.4,
+      "unit": ""
+    },
+    {
+      "id": "gate3",
+      "name": "Gate 4",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "step4",
+      "name": "Step 5",
+      "type": "float",
+      "min": -1,
+      "max": 1,
+      "default": -0.8,
+      "unit": ""
+    },
+    {
+      "id": "gate4",
+      "name": "Gate 5",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "step5",
+      "name": "Step 6",
+      "type": "float",
+      "min": -1,
+      "max": 1,
+      "default": 0.2,
+      "unit": ""
+    },
+    {
+      "id": "gate5",
+      "name": "Gate 6",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "step6",
+      "name": "Step 7",
+      "type": "float",
+      "min": -1,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "gate6",
+      "name": "Gate 7",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "step7",
+      "name": "Step 8",
+      "type": "float",
+      "min": -1,
+      "max": 1,
+      "default": -0.4,
+      "unit": ""
+    },
+    {
+      "id": "gate7",
+      "name": "Gate 8",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "r0src",
+      "name": "Source",
+      "type": "int",
+      "min": 0,
+      "max": 7,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "r0dst",
+      "name": "Destination",
+      "type": "int",
+      "min": 0,
+      "max": 12,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "r0amt",
+      "name": "Amount",
+      "type": "float",
+      "min": -1,
+      "max": 1,
+      "default": 0.25,
+      "unit": ""
+    },
+    {
+      "id": "r0bip",
+      "name": "Bipolar",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "r0on",
+      "name": "Connected",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "r1src",
+      "name": "Source",
+      "type": "int",
+      "min": 0,
+      "max": 7,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r1dst",
+      "name": "Destination",
+      "type": "int",
+      "min": 0,
+      "max": 12,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r1amt",
+      "name": "Amount",
+      "type": "float",
+      "min": -1,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r1bip",
+      "name": "Bipolar",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "r1on",
+      "name": "Connected",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r2src",
+      "name": "Source",
+      "type": "int",
+      "min": 0,
+      "max": 7,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r2dst",
+      "name": "Destination",
+      "type": "int",
+      "min": 0,
+      "max": 12,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r2amt",
+      "name": "Amount",
+      "type": "float",
+      "min": -1,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r2bip",
+      "name": "Bipolar",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "r2on",
+      "name": "Connected",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r3src",
+      "name": "Source",
+      "type": "int",
+      "min": 0,
+      "max": 7,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r3dst",
+      "name": "Destination",
+      "type": "int",
+      "min": 0,
+      "max": 12,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r3amt",
+      "name": "Amount",
+      "type": "float",
+      "min": -1,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r3bip",
+      "name": "Bipolar",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "r3on",
+      "name": "Connected",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r4src",
+      "name": "Source",
+      "type": "int",
+      "min": 0,
+      "max": 7,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r4dst",
+      "name": "Destination",
+      "type": "int",
+      "min": 0,
+      "max": 12,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r4amt",
+      "name": "Amount",
+      "type": "float",
+      "min": -1,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r4bip",
+      "name": "Bipolar",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "r4on",
+      "name": "Connected",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r5src",
+      "name": "Source",
+      "type": "int",
+      "min": 0,
+      "max": 7,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r5dst",
+      "name": "Destination",
+      "type": "int",
+      "min": 0,
+      "max": 12,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r5amt",
+      "name": "Amount",
+      "type": "float",
+      "min": -1,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r5bip",
+      "name": "Bipolar",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "r5on",
+      "name": "Connected",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r6src",
+      "name": "Source",
+      "type": "int",
+      "min": 0,
+      "max": 7,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r6dst",
+      "name": "Destination",
+      "type": "int",
+      "min": 0,
+      "max": 12,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r6amt",
+      "name": "Amount",
+      "type": "float",
+      "min": -1,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r6bip",
+      "name": "Bipolar",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "r6on",
+      "name": "Connected",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r7src",
+      "name": "Source",
+      "type": "int",
+      "min": 0,
+      "max": 7,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r7dst",
+      "name": "Destination",
+      "type": "int",
+      "min": 0,
+      "max": 12,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r7amt",
+      "name": "Amount",
+      "type": "float",
+      "min": -1,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    },
+    {
+      "id": "r7bip",
+      "name": "Bipolar",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": ""
+    },
+    {
+      "id": "r7on",
+      "name": "Connected",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": ""
+    }
+  ],
+  "controls": [
+    {
+      "id": "power",
+      "name": "Power",
+      "kind": "value"
+    },
+    {
+      "id": "mix",
+      "name": "Wet / dry",
+      "kind": "value"
+    },
+    {
+      "id": "output",
+      "name": "Output",
+      "kind": "value"
+    },
+    {
+      "id": "pan",
+      "name": "Pan",
+      "kind": "value"
+    },
+    {
+      "id": "cutoff",
+      "name": "Cutoff",
+      "kind": "value"
+    },
+    {
+      "id": "resonance",
+      "name": "Resonance",
+      "kind": "value"
+    },
+    {
+      "id": "filterMode",
+      "name": "Filter type",
+      "kind": "value"
+    },
+    {
+      "id": "filterOn",
+      "name": "Filter",
+      "kind": "value"
+    },
+    {
+      "id": "drive",
+      "name": "Drive",
+      "kind": "value"
+    },
+    {
+      "id": "bits",
+      "name": "Bit depth",
+      "kind": "value"
+    },
+    {
+      "id": "crushRate",
+      "name": "Sample rate",
+      "kind": "value"
+    },
+    {
+      "id": "delayTime",
+      "name": "Delay time",
+      "kind": "value"
+    },
+    {
+      "id": "feedback",
+      "name": "Feedback",
+      "kind": "value"
+    },
+    {
+      "id": "delayMix",
+      "name": "Delay mix",
+      "kind": "value"
+    },
+    {
+      "id": "bpm",
+      "name": "Tempo",
+      "kind": "value"
+    },
+    {
+      "id": "clockRun",
+      "name": "Clock run",
+      "kind": "value"
+    },
+    {
+      "id": "synthOn",
+      "name": "Synth voice",
+      "kind": "value"
+    },
+    {
+      "id": "synthLevel",
+      "name": "Voice level",
+      "kind": "value"
+    },
+    {
+      "id": "pitch",
+      "name": "Pitch",
+      "kind": "value"
+    },
+    {
+      "id": "shape",
+      "name": "Saw / pulse morph",
+      "kind": "value"
+    },
+    {
+      "id": "fm",
+      "name": "FM index",
+      "kind": "value"
+    },
+    {
+      "id": "fmRatio",
+      "name": "FM ratio",
+      "kind": "value"
+    },
+    {
+      "id": "attack",
+      "name": "Attack",
+      "kind": "value"
+    },
+    {
+      "id": "decay",
+      "name": "Decay",
+      "kind": "value"
+    },
+    {
+      "id": "sustain",
+      "name": "Sustain",
+      "kind": "value"
+    },
+    {
+      "id": "release",
+      "name": "Release",
+      "kind": "value"
+    },
+    {
+      "id": "followerAttack",
+      "name": "Follow attack",
+      "kind": "value"
+    },
+    {
+      "id": "followerRelease",
+      "name": "Follow release",
+      "kind": "value"
+    },
+    {
+      "id": "followerGain",
+      "name": "Follow gain",
+      "kind": "value"
+    },
+    {
+      "id": "lfo1Rate",
+      "name": "Rate",
+      "kind": "value"
+    },
+    {
+      "id": "lfo1Shape",
+      "name": "Shape",
+      "kind": "value"
+    },
+    {
+      "id": "lfo1Sync",
+      "name": "Tempo sync",
+      "kind": "value"
+    },
+    {
+      "id": "lfo1Division",
+      "name": "Beats per cycle",
+      "kind": "value"
+    },
+    {
+      "id": "lfo1Phase",
+      "name": "Phase",
+      "kind": "value"
+    },
+    {
+      "id": "lfo2Rate",
+      "name": "Rate",
+      "kind": "value"
+    },
+    {
+      "id": "lfo2Shape",
+      "name": "Shape",
+      "kind": "value"
+    },
+    {
+      "id": "lfo2Sync",
+      "name": "Tempo sync",
+      "kind": "value"
+    },
+    {
+      "id": "lfo2Division",
+      "name": "Beats per cycle",
+      "kind": "value"
+    },
+    {
+      "id": "lfo2Phase",
+      "name": "Phase",
+      "kind": "value"
+    },
+    {
+      "id": "seqDivision",
+      "name": "Beats per step",
+      "kind": "value"
+    },
+    {
+      "id": "seqSlew",
+      "name": "Slew",
+      "kind": "value"
+    },
+    {
+      "id": "step0",
+      "name": "Step 1",
+      "kind": "value"
+    },
+    {
+      "id": "gate0",
+      "name": "Gate 1",
+      "kind": "value"
+    },
+    {
+      "id": "step1",
+      "name": "Step 2",
+      "kind": "value"
+    },
+    {
+      "id": "gate1",
+      "name": "Gate 2",
+      "kind": "value"
+    },
+    {
+      "id": "step2",
+      "name": "Step 3",
+      "kind": "value"
+    },
+    {
+      "id": "gate2",
+      "name": "Gate 3",
+      "kind": "value"
+    },
+    {
+      "id": "step3",
+      "name": "Step 4",
+      "kind": "value"
+    },
+    {
+      "id": "gate3",
+      "name": "Gate 4",
+      "kind": "value"
+    },
+    {
+      "id": "step4",
+      "name": "Step 5",
+      "kind": "value"
+    },
+    {
+      "id": "gate4",
+      "name": "Gate 5",
+      "kind": "value"
+    },
+    {
+      "id": "step5",
+      "name": "Step 6",
+      "kind": "value"
+    },
+    {
+      "id": "gate5",
+      "name": "Gate 6",
+      "kind": "value"
+    },
+    {
+      "id": "step6",
+      "name": "Step 7",
+      "kind": "value"
+    },
+    {
+      "id": "gate6",
+      "name": "Gate 7",
+      "kind": "value"
+    },
+    {
+      "id": "step7",
+      "name": "Step 8",
+      "kind": "value"
+    },
+    {
+      "id": "gate7",
+      "name": "Gate 8",
+      "kind": "value"
+    },
+    {
+      "id": "r0src",
+      "name": "Source",
+      "kind": "value"
+    },
+    {
+      "id": "r0dst",
+      "name": "Destination",
+      "kind": "value"
+    },
+    {
+      "id": "r0amt",
+      "name": "Amount",
+      "kind": "value"
+    },
+    {
+      "id": "r0bip",
+      "name": "Bipolar",
+      "kind": "value"
+    },
+    {
+      "id": "r0on",
+      "name": "Connected",
+      "kind": "value"
+    },
+    {
+      "id": "r1src",
+      "name": "Source",
+      "kind": "value"
+    },
+    {
+      "id": "r1dst",
+      "name": "Destination",
+      "kind": "value"
+    },
+    {
+      "id": "r1amt",
+      "name": "Amount",
+      "kind": "value"
+    },
+    {
+      "id": "r1bip",
+      "name": "Bipolar",
+      "kind": "value"
+    },
+    {
+      "id": "r1on",
+      "name": "Connected",
+      "kind": "value"
+    },
+    {
+      "id": "r2src",
+      "name": "Source",
+      "kind": "value"
+    },
+    {
+      "id": "r2dst",
+      "name": "Destination",
+      "kind": "value"
+    },
+    {
+      "id": "r2amt",
+      "name": "Amount",
+      "kind": "value"
+    },
+    {
+      "id": "r2bip",
+      "name": "Bipolar",
+      "kind": "value"
+    },
+    {
+      "id": "r2on",
+      "name": "Connected",
+      "kind": "value"
+    },
+    {
+      "id": "r3src",
+      "name": "Source",
+      "kind": "value"
+    },
+    {
+      "id": "r3dst",
+      "name": "Destination",
+      "kind": "value"
+    },
+    {
+      "id": "r3amt",
+      "name": "Amount",
+      "kind": "value"
+    },
+    {
+      "id": "r3bip",
+      "name": "Bipolar",
+      "kind": "value"
+    },
+    {
+      "id": "r3on",
+      "name": "Connected",
+      "kind": "value"
+    },
+    {
+      "id": "r4src",
+      "name": "Source",
+      "kind": "value"
+    },
+    {
+      "id": "r4dst",
+      "name": "Destination",
+      "kind": "value"
+    },
+    {
+      "id": "r4amt",
+      "name": "Amount",
+      "kind": "value"
+    },
+    {
+      "id": "r4bip",
+      "name": "Bipolar",
+      "kind": "value"
+    },
+    {
+      "id": "r4on",
+      "name": "Connected",
+      "kind": "value"
+    },
+    {
+      "id": "r5src",
+      "name": "Source",
+      "kind": "value"
+    },
+    {
+      "id": "r5dst",
+      "name": "Destination",
+      "kind": "value"
+    },
+    {
+      "id": "r5amt",
+      "name": "Amount",
+      "kind": "value"
+    },
+    {
+      "id": "r5bip",
+      "name": "Bipolar",
+      "kind": "value"
+    },
+    {
+      "id": "r5on",
+      "name": "Connected",
+      "kind": "value"
+    },
+    {
+      "id": "r6src",
+      "name": "Source",
+      "kind": "value"
+    },
+    {
+      "id": "r6dst",
+      "name": "Destination",
+      "kind": "value"
+    },
+    {
+      "id": "r6amt",
+      "name": "Amount",
+      "kind": "value"
+    },
+    {
+      "id": "r6bip",
+      "name": "Bipolar",
+      "kind": "value"
+    },
+    {
+      "id": "r6on",
+      "name": "Connected",
+      "kind": "value"
+    },
+    {
+      "id": "r7src",
+      "name": "Source",
+      "kind": "value"
+    },
+    {
+      "id": "r7dst",
+      "name": "Destination",
+      "kind": "value"
+    },
+    {
+      "id": "r7amt",
+      "name": "Amount",
+      "kind": "value"
+    },
+    {
+      "id": "r7bip",
+      "name": "Bipolar",
+      "kind": "value"
+    },
+    {
+      "id": "r7on",
+      "name": "Connected",
+      "kind": "value"
+    }
+  ],
+  "source": "gantasmo-void-native-rack"
+}

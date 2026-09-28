@@ -1,3 +1,4 @@
+import { startRenderingWithVoid } from '../../modules/void/runtime';
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import {
@@ -349,7 +350,7 @@ const cropAudioBlob = async (
     src.buffer = audioBuf;
     src.connect(offline.destination);
     src.start(0, safeOffset, safeDur);
-    const rendered = await offline.startRendering();
+    const rendered = await startRenderingWithVoid(offline);
     return encodeWav(rendered);
   } finally {
     tmpCtx.close().catch(() => {});
@@ -4957,19 +4958,35 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
     return Math.max(0, timelineClientXToSec(clientX));
   }, [timelineClientXToSec]);
 
+  /** Where the playhead lands when the user drags it or clicks the ruler to
+   *  seek: the SAME magnet the clip drag uses, so the playhead sticks to clip
+   *  edges, markers and the loop as well as the grid. Snap off is a free seek —
+   *  that is the "ability to" opt out. The playhead is a point, so it is offered
+   *  to the targets with zero duration; it is never its own target (no clip is
+   *  moving, and the cues are markers/loop, not the playhead). */
+  const snapPlayheadSec = useCallback((desired: number): number => {
+    if (snap === 'off') return Math.max(0, desired);
+    const magnets = magnetTargetsFor(useEditorStore.getState().clips, [], [
+      ...markers.map((m) => m.t),
+      loopEnabled ? loopStart : null,
+      loopEnabled ? loopEnd : null,
+    ]);
+    return magnetStart(desired, 0, magnets, pxToSec(8), snapSec(desired));
+  }, [snap, markers, loopEnabled, loopStart, loopEnd, pxToSec, snapSec]);
+
   const onPlayheadPointerDown = (e: React.PointerEvent) => {
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
     const wasPlaying = isEditorTimelinePlaying();
     if (wasPlaying) stopEditorPlayback();
-    const sec = secFromClientX(e.clientX);
+    const sec = snapPlayheadSec(secFromClientX(e.clientX));
     setPlayhead(sec);
     playheadDragRef.current = { startX: e.clientX, startSec: sec, wasPlaying };
   };
 
   const onPlayheadPointerMove = (e: React.PointerEvent) => {
     if (!playheadDragRef.current) return;
-    seekEditorTo(secFromClientX(e.clientX));
+    seekEditorTo(snapPlayheadSec(secFromClientX(e.clientX)));
   };
 
   const onPlayheadPointerUp = (e: React.PointerEvent) => {
@@ -5086,7 +5103,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
     endRulerPress(e.currentTarget, e.pointerId);
     // No lane under a ruler click: a track-scoped range ignores the scope there
     // (rangeContains), so only the time decides whether the click is outside it.
-    if (!press.dragging) placeClickAt(secFromClientX(e.clientX), 'ruler', { trackId: null });
+    if (!press.dragging) placeClickAt(snapPlayheadSec(secFromClientX(e.clientX)), 'ruler', { trackId: null });
   };
 
   const onRulerPointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {

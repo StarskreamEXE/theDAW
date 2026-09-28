@@ -1,3 +1,4 @@
+import { VoidPanel } from '../../../modules/void/VoidPanel';
 /**
  * EffectControls — ONE schema-driven control panel for any effect.
  *
@@ -212,6 +213,12 @@ export const EffectControls: React.FC<EffectControlsProps> = ({
       />
     );
   };
+
+  if (schema.id === 'gantasmo_void') {
+    return <VoidPanel params={params} display={display} onChange={onChange}
+      idPrefix={idPrefix} layout={layout} enabled={enabled}
+      onToggleEnabled={onToggleEnabled} headerExtra={headerExtra} />;
+  }
 
   return (
     <div className={`flex flex-col gap-2 min-w-0 ${className ?? ''}`} data-effect-controls={schema.id}>

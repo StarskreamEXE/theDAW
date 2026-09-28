@@ -1,3 +1,4 @@
+import { startRenderingWithVoid } from '../modules/void/runtime';
 /**
  * renderCore — ONE offline bounce for the whole timeline.
  *
@@ -1234,7 +1235,7 @@ export async function renderBounce(req: BounceRequest, deps: RenderDeps): Promis
     // the render ran `padSec` past the window so that the last `maxSec` of
     // the music would exist to be pulled into place, and that overshoot is
     // dropped here rather than shipped.
-    const rendered = trimLeadingSec(await ctx.startRendering(), trimSec, plan?.contextFrames ?? outLength);
+    const rendered = trimLeadingSec(await startRenderingWithVoid(ctx), trimSec, plan?.contextFrames ?? outLength);
     // F24: cut the preroll off the front and the tail down to exactly
     // `plan.keepFrames`, so a range render's contract is the buffer LENGTH,
     // the same way `outLength` is the whole-timeline render's. Absent a

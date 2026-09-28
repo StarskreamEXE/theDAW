@@ -50,6 +50,7 @@ import { djControlSource } from './state/xrControlDjSource';
 import { makeControlSource } from './state/makeControlSource';
 import { processControlSource } from './state/processControlSource';
 import { liveFxControlSource } from './state/liveFxControlSource';
+import { startVoidControlSource } from './state/voidControlSource';
 import { transportControlSource } from './state/transportControlSource';
 import { swayControlSource, startSwayXrMirror } from './state/swayControlSource';
 import { startSwayBus } from './state/swayBus';
@@ -481,11 +482,16 @@ export default function App() {
     // LIVE (master FX): always-available, non-destructive sound shaping on the
     // player output — the VST-Foundry demo-mode bind-test surface.
     registerXrControlSource(liveFxControlSource);
+    // VOID: one full parameter surface per gantasmo_void chain entry (track /
+    // bus / master), derived from the chains live — adding a VOID in EDIT
+    // EFFECTS publishes its targets, removing it retires them.
+    const stopVoidSource = startVoidControlSource();
     // Transport: footer play/pause/seek/volume/loop for the phone companion
     // (Phase 3) and the headset (Phase 7 B1).
     registerXrControlSource(transportControlSource);
     startXrControl();
     return () => {
+      stopVoidSource();
       stopXrControl();
     };
   }, []);
