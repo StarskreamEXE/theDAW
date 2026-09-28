@@ -23,7 +23,11 @@ def stop_all_sidecars() -> None:
     targets = [
         ("backend.modules.vj.sidecar", "stop", False),
         ("backend.modules.lyria.sidecar", "stop", False),
-        ("backend.modules.foundry.sidecar", "stop", False),
+        # The VST Foundry is deliberately NOT stopped here. It hosts the
+        # Foundry agent's live chat session, and every backend restart,
+        # relaunch (the launcher's POST /api/admin/shutdown) or update used to
+        # shut it down mid-reply. The next backend adopts the running Foundry
+        # through ensure_running; POST /api/foundry/stop stops it explicitly.
         ("backend.modules.underfit.sidecar", "stop", False),
         ("backend.modules.magenta.sidecar", "stop_engine", False),
         ("backend.modules.stems.sidecar", "stop", True),

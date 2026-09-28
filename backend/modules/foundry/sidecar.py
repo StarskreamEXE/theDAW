@@ -402,13 +402,18 @@ def stop() -> bool:
 
 
 def _atexit_stop() -> None:
-    """Best-effort teardown so the spawned Node server doesn't orphan when the
-    backend process exits normally. Registered at import time; guarded so a
-    teardown error never propagates out of interpreter shutdown."""
-    try:
-        stop()
-    except Exception:
-        pass
+    """Leave the Foundry running when the backend exits.
+
+    This used to call stop(), and every graceful backend exit (the launcher's
+    POST /api/admin/shutdown on relaunch, a supervisor restart) shut the
+    Foundry down mid-session, cutting the Foundry agent's chat stream
+    (ERR_INCOMPLETE_CHUNKED_ENCODING in the orb). The next backend adopts the
+    running Foundry through ensure_running, and quitting the desktop app
+    still takes it down with the backend's process tree (taskkill /T).
+    POST /api/foundry/stop remains the explicit way to stop it."""
+    global _proc, _resolved_url
+    _proc = None
+    _resolved_url = None
 
 
 atexit.register(_atexit_stop)
