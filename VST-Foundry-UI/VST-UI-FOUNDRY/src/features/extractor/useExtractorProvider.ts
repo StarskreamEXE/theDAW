@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import { LS_PROVIDER_KEYS } from "../../components/orb/constants";
 
 export type ExtractProvider = "gemini" | "openrouter";
-export interface ExtractModel { id: string; label: string; capabilities: string[] }
+/** A model as the extractor picker sees it. `compatible` is whether it can run
+ *  Extract at all; `reason` says why not when it cannot. */
+export interface ExtractModel { id: string; label: string; capabilities: string[]; compatible: boolean; reason?: string }
 
 const EXTRACT_DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const OPENROUTER_MODEL_PREFERENCE = [
@@ -10,6 +12,27 @@ const OPENROUTER_MODEL_PREFERENCE = [
   /^google\/gemini[^:]*flash[^:]*$/,
   /^google\/gemini/,
 ];
+
+/** Short tags for the capabilities the server reads off OpenRouter's live
+ *  catalog (`capabilitiesFromOpenRouterModel`), always in this order. */
+const CAPABILITY_TAGS: [capability: string, tag: string][] = [
+  ["vision", "vision"],
+  ["reasoning", "thinking"],
+  ["structured_output", "JSON"],
+  ["tools", "tools"],
+];
+
+export function capabilityTags(capabilities: readonly string[]): string[] {
+  return CAPABILITY_TAGS.filter(([capability]) => capabilities.includes(capability)).map(([, tag]) => tag);
+}
+
+/** Every Extract call sends the canvas as an image, so a model that cannot take
+ *  image input cannot run it. Native Gemini models are all multimodal; an
+ *  OpenRouter model has to say so in its catalog entry. */
+export function extractCompatibility(provider: ExtractProvider, capabilities: readonly string[]): { compatible: boolean; reason?: string } {
+  if (provider === "gemini" || capabilities.includes("vision")) return { compatible: true };
+  return { compatible: false, reason: "no image input" };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -30,15 +53,18 @@ function readApiKey(provider: ExtractProvider): string {
   }
 }
 
+/** Only a compatible model is ever chosen — not the remembered one, not a
+ *  preference match, not the provider's default. */
 export function chooseExtractorModel(provider: ExtractProvider, models: ExtractModel[], previous: string, defaultModel: string): string {
-  if (models.some((entry) => entry.id === previous)) return previous;
+  const usable = models.filter((entry) => entry.compatible);
+  if (usable.some((entry) => entry.id === previous)) return previous;
   if (provider === "openrouter") {
     for (const preference of OPENROUTER_MODEL_PREFERENCE) {
-      const match = models.find((entry) => preference.test(entry.id));
+      const match = usable.find((entry) => preference.test(entry.id));
       if (match) return match.id;
     }
-  } else if (models.some((entry) => entry.id === EXTRACT_DEFAULT_MODEL)) return EXTRACT_DEFAULT_MODEL;
-  return models.find((entry) => entry.id === defaultModel)?.id || models[0]?.id || "";
+  } else if (usable.some((entry) => entry.id === EXTRACT_DEFAULT_MODEL)) return EXTRACT_DEFAULT_MODEL;
+  return usable.find((entry) => entry.id === defaultModel)?.id || usable[0]?.id || "";
 }
 
 export function useExtractorProvider(isOpen: boolean) {
@@ -60,13 +86,21 @@ export function useExtractorProvider(isOpen: boolean) {
         const response = await fetch(url);
         if (!response.ok) throw new Error("Models unavailable");
         const data: unknown = await response.json();
+        // The whole catalog is kept: models that cannot run Extract are tagged
+        // with the reason and listed after the ones that can, not dropped.
         const availableModels = entries(data, "models").flatMap((entry): ExtractModel[] => {
           if (!isRecord(entry) || typeof entry.id !== "string" || !entry.id) return [];
           const capabilities = Array.isArray(entry.capabilities)
             ? entry.capabilities.filter((capability): capability is string => typeof capability === "string") : [];
-          if (provider === "openrouter" && !capabilities.includes("vision")) return [];
-          return [{ id: entry.id, label: typeof entry.label === "string" ? entry.label : entry.id, capabilities }];
+          return [{
+            id: entry.id,
+            label: typeof entry.label === "string" ? entry.label : entry.id,
+            capabilities,
+            ...extractCompatibility(provider, capabilities),
+          }];
         });
+        // Stable sort: compatible first, catalog order kept within each group.
+        availableModels.sort((a, b) => Number(b.compatible) - Number(a.compatible));
         if (cancelled) return;
         let defaultModel = "";
         try {
@@ -93,7 +127,7 @@ export function useExtractorProvider(isOpen: boolean) {
     provider, apiKey: "", model: "", availableModels: [], isLoading: true, error: "",
   };
   const setModel = (model: string) => {
-    if (!current.availableModels.some((entry) => entry.id === model)) return;
+    if (!current.availableModels.some((entry) => entry.id === model && entry.compatible)) return;
     previousModels.current[provider] = model;
     setState((previous) => ({ ...previous, model }));
   };

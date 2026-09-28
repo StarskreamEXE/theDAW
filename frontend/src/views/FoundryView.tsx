@@ -21,6 +21,13 @@ export const FoundryView: React.FC = () => {
   const [url, setUrl] = useState<string | null>(null);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [detail, setDetail] = useState<string>('');
+  // Bumped on every (re)load. Rides the iframe's `key` so React tears the old
+  // iframe DOM node down and mounts a fresh one — the ONLY way to force a real
+  // reload when the URL string is unchanged (e.g. after the sidecar rebuilds
+  // and restarts on the same port, so the src stays `:5472` but the served
+  // bundle is new). Without this, clicking Reload rebuilt the same src string,
+  // React saw no attribute change, and the stale bundle stayed on screen.
+  const [reloadKey, setReloadKey] = useState(0);
   const retriesRef = useRef(0);
   const timerRef = useRef<number | null>(null);
   const uiMode = useAppUiStore((s) => s.uiMode);
@@ -84,6 +91,9 @@ export const FoundryView: React.FC = () => {
 
   const retry = () => {
     retriesRef.current = 0;
+    // Force a fresh iframe element even if loadUrl resolves to the same src
+    // (sidecar restarted on the same port with a new build).
+    setReloadKey((k) => k + 1);
     void loadUrl();
   };
 
@@ -157,6 +167,7 @@ export const FoundryView: React.FC = () => {
       <div className="flex-1 min-h-0 relative">
         {status === 'ready' && url ? (
           <iframe
+            key={reloadKey}
             ref={iframeRef}
             src={url}
             title="VST Foundry"

@@ -1488,6 +1488,16 @@ export default function App() {
           isOpen={isExtractorOpen}
           onClose={() => setIsExtractorOpen(false)}
           sourceImage={canvasState.backgroundImage}
+          assets={assets}
+          placedImages={elements
+            .filter((el) => el.type === "Image" && el.assetId)
+            .map((el) => {
+              const asset = assets.find((a) => a.id === el.assetId);
+              return asset
+                ? { id: el.id, name: el.name || asset.name, url: asset.url }
+                : null;
+            })
+            .filter((p): p is { id: string; name: string; url: string } => p !== null)}
           onAddAssets={handleExtractorAddAssets}
           onPlaceLayers={handleExtractorPlaceLayers}
           onPlaceModules={handleExtractorPlaceModules}

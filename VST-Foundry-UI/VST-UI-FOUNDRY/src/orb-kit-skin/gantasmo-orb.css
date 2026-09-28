@@ -71,7 +71,6 @@
 .gantasmo-orb-theme .aether-orb-toggle.dragging {
     cursor: grabbing;
     transition: none !important;
-    pointer-events: auto;
 }
 
 .gantasmo-orb-theme .aether-orb-toggle:hover .aether-orb-main {

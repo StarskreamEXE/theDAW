@@ -27,6 +27,7 @@ import { useExtractorKeyboard } from "../../features/extractor/useExtractorKeybo
 import ExtractCanvas from "./ExtractCanvas";
 import ExtractTray from "./ExtractTray";
 import MaskEditor from "./MaskEditor";
+import SourcePicker, { ExtractSource } from "./SourcePicker";
 
 // A labeled cutout mapped back onto the source (background) image. Bounds are
 // normalized [0..1]; the caller scales them onto canvasState dims to place an
@@ -63,6 +64,11 @@ interface ExtractorModalProps {
   isOpen: boolean;
   onClose: () => void;
   sourceImage: string | null; // canvasState.backgroundImage
+  // Additional source images the extractor can operate on beyond the
+  // background: the project's asset library and any Image elements already
+  // placed on the canvas. Both optional so existing callers keep working.
+  assets?: Asset[];
+  placedImages?: { id: string; name: string; url: string }[];
   onAddAssets: (assets: Asset[]) => void;
   onPlaceLayers: (items: PlacedLayer[]) => void;
   onPlaceModules: (modules: PlacedModule[]) => void;
@@ -78,11 +84,19 @@ export default function ExtractorModal({
   isOpen,
   onClose,
   sourceImage,
+  assets = [],
+  placedImages = [],
   onAddAssets,
   onPlaceLayers,
   onPlaceModules,
   onAddTextures,
 }: ExtractorModalProps) {
+  // The image the extractor currently operates on. Defaults to the background
+  // but can be switched to any asset / placed image / imported file. All
+  // element bounds are normalized to whichever image is active.
+  const [activeSourceUrl, setActiveSourceUrl] = useState<string | null>(
+    sourceImage,
+  );
   const [elements, setElements] = useState<ExtractedElement[]>([]);
   const [panels, setPanels] = useState<ExtractedPanel[]>([]);
   const [isDetectingPanels, setIsDetectingPanels] = useState(false);
@@ -123,14 +137,62 @@ export default function ExtractorModal({
   // Lifecycle
   // ---------------------------------------------------------------------------
 
+  // Assemble the list of images the extractor can work on: background first,
+  // then Image elements on the canvas, then the asset library. Deduped by URL
+  // so the same image never appears twice (e.g. a placed asset).
+  // The strip only shows the images you actually reach for: the background and
+  // anything already ON the canvas. The full asset library (routinely >1000
+  // items) is NOT dumped into the bar — it lives behind the picker's "Browse
+  // library" search, so the strip stays short and usable. seenUrls dedupes
+  // across both lists (a library asset already placed on the canvas shows once,
+  // in the strip).
+  const stripSources: ExtractSource[] = [];
+  const librarySources: ExtractSource[] = [];
+  const seenUrls = new Set<string>();
+  const pushTo = (arr: ExtractSource[], s: ExtractSource) => {
+    if (!s.url || seenUrls.has(s.url)) return;
+    seenUrls.add(s.url);
+    arr.push(s);
+  };
+  if (sourceImage)
+    pushTo(stripSources, { id: "background", name: "Background", url: sourceImage, kind: "background" });
+  placedImages.forEach((p) =>
+    pushTo(stripSources, { id: `placed-${p.id}`, name: p.name, url: p.url, kind: "placed" }),
+  );
+  assets.forEach((a) =>
+    pushTo(librarySources, { id: `asset-${a.id}`, name: a.name, url: a.url, kind: "asset" }),
+  );
+
+  // Keep a valid active source: default to the background (or first available)
+  // when nothing is chosen yet, and recover if the active image disappears.
+  useEffect(() => {
+    if (activeSourceUrl && seenUrls.has(activeSourceUrl)) return;
+    setActiveSourceUrl(sourceImage ?? stripSources[0]?.url ?? librarySources[0]?.url ?? null);
+    // seenUrls/stripSources/librarySources are recomputed each render from deps.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sourceImage, activeSourceUrl, assets, placedImages]);
+
+  // Read a freshly imported file as a data URL, register it as an asset, and
+  // make it the active source so the user can immediately extract from it.
+  const handleImportSource = (file: File) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = reader.result as string;
+      if (!url) return;
+      onAddAssets([{ id: crypto.randomUUID(), name: file.name, url }]);
+      setActiveSourceUrl(url);
+    };
+    reader.readAsDataURL(file);
+  };
+
   // The workspace SURVIVES close/reopen — captured elements, cutouts, and
   // settings stay put so closing the modal never throws work away. State only
-  // resets when the background image itself changes, because every element's
+  // resets when the ACTIVE source image changes, because every element's
   // bounds are relative to that image.
-  const prevSourceRef = useRef<string | null>(sourceImage);
+  const prevSourceRef = useRef<string | null>(activeSourceUrl);
   useEffect(() => {
-    if (prevSourceRef.current === sourceImage) return;
-    prevSourceRef.current = sourceImage;
+    if (prevSourceRef.current === activeSourceUrl) return;
+    prevSourceRef.current = activeSourceUrl;
     blobUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
     blobUrlsRef.current.clear();
     imageRef.current = null;
@@ -142,7 +204,7 @@ export default function ExtractorModal({
     setIsDetecting(false);
     setIsProcessing(false);
     setDetectError(null);
-  }, [sourceImage, clearSelection]);
+  }, [activeSourceUrl, clearSelection]);
 
   // Final safety net: revoke any remaining owned blob URLs on unmount.
   useEffect(() => {
@@ -374,7 +436,7 @@ export default function ExtractorModal({
   // Auto detect — downscales the source to <=2048 max dim before base64.
   // ---------------------------------------------------------------------------
   const handleAutoDetect = async () => {
-    if (!providerReady || !sourceImage || !imageRef.current) return;
+    if (!providerReady || !activeSourceUrl || !imageRef.current) return;
     setIsDetecting(true);
     setDetectError(null);
 
@@ -441,7 +503,7 @@ export default function ExtractorModal({
   // (rate-limit safety, same as Process Pending).
   // ---------------------------------------------------------------------------
   const handleDetectModules = async () => {
-    if (!providerReady || !sourceImage || !imageRef.current) return;
+    if (!providerReady || !activeSourceUrl || !imageRef.current) return;
     setIsDetectingPanels(true);
     setDetectError(null);
     try {
@@ -893,7 +955,7 @@ export default function ExtractorModal({
             <button
               type="button"
               onClick={handleAutoDetect}
-              disabled={!providerReady || !sourceImage || isDetecting}
+              disabled={!providerReady || !activeSourceUrl || isDetecting}
               className="btn-3d text-white text-sm font-medium py-1.5 px-3 rounded disabled:opacity-50 flex items-center gap-2"
             >
               {isDetecting ? (
@@ -907,7 +969,7 @@ export default function ExtractorModal({
             <button
               type="button"
               onClick={handleDetectModules}
-              disabled={!providerReady || !sourceImage || isDetectingPanels}
+              disabled={!providerReady || !activeSourceUrl || isDetectingPanels}
               className="btn-3d text-white text-sm font-medium py-1.5 px-3 rounded disabled:opacity-50 flex items-center gap-2"
             >
               {isDetectingPanels ? (
@@ -929,20 +991,29 @@ export default function ExtractorModal({
           </div>
         </div>
 
+        {/* Source picker: choose which image to extract from */}
+        <SourcePicker
+          stripSources={stripSources}
+          librarySources={librarySources}
+          activeUrl={activeSourceUrl}
+          onSelect={setActiveSourceUrl}
+          onImport={handleImportSource}
+        />
+
         {/* Body: draw surface + asset tray */}
         <div className="flex-1 flex overflow-hidden">
           <div
             className="flex-1 relative overflow-auto flex items-center justify-center p-8 bg-app-surface"
             style={{ backgroundImage: CHECKER_TILE }}
           >
-            {!sourceImage ? (
+            {!activeSourceUrl ? (
               <div className="text-app-muted flex flex-col items-center gap-4">
                 <ImageIcon className="w-16 h-16 opacity-50" />
-                <p>Upload a background image on the canvas first.</p>
+                <p>Pick a source above, or import an image to extract from.</p>
               </div>
             ) : (
               <ExtractCanvas
-                imageUrl={sourceImage}
+                imageUrl={activeSourceUrl}
                 onLoad={onImageLoad}
                 elements={elements}
                 onDrawBox={handleManualDraw}
