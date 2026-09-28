@@ -52,11 +52,15 @@ const BACKEND = process.env.SA3_BACKEND_URL ?? 'http://localhost:8600';
 const requireFromCwd = createRequire(path.join(process.cwd(), 'package.json'));
 const { chromium } = requireFromCwd('playwright') as typeof import('playwright');
 const REPO_ROOT = path.resolve(process.cwd().endsWith('frontend') ? '..' : '.');
-const OUT_DIR = path.resolve(
-  process.cwd().endsWith('frontend')
-    ? '../docs/screenshots'
-    : 'docs/screenshots',
-);
+// SA3_SHOTS_OUT_DIR=<dir> writes the frames somewhere other than the gallery
+// (e.g. a one-off companion set) so the README frames are left alone.
+const OUT_DIR = process.env.SA3_SHOTS_OUT_DIR
+  ? path.resolve(process.env.SA3_SHOTS_OUT_DIR)
+  : path.resolve(
+      process.cwd().endsWith('frontend')
+        ? '../docs/screenshots'
+        : 'docs/screenshots',
+    );
 // SA3_SHOTS_THEME=<theme id> shoots every scene in that colour theme (the
 // README gallery is shot in 'brushed-steel'); unset keeps the app default.
 const THEME = (process.env.SA3_SHOTS_THEME ?? '').trim();

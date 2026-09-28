@@ -35,8 +35,21 @@ export interface LibraryEntry {
 const SHOWCASE_TITLE = process.env.SA3_SHOWCASE_TRACK ?? 'Et Tu Machina';
 const NOTATION_TITLE = process.env.SA3_NOTATION_TRACK ?? 'Et Tu Machina';
 
-async function fetchEntries(baseUrl: string): Promise<LibraryEntry[]> {
-  const r = await fetch(`${baseUrl}/api/library/entries`);
+// SA3_SHOWCASE_ID / SA3_NOTATION_ID pin the entry outright, skipping title
+// resolution. Useful when several entries share the showcase title.
+const SHOWCASE_ID = (process.env.SA3_SHOWCASE_ID ?? '').trim();
+const NOTATION_ID = (process.env.SA3_NOTATION_ID ?? '').trim();
+
+// The unpaged listing returns the whole library in one body, which past a
+// couple of hundred thousand entries is longer than a JS string can be
+// (ERR_STRING_TOO_LONG). Always ask for one page: a title search when there
+// is one, the most recent page otherwise.
+const PAGE_LIMIT = 500;
+
+async function fetchEntries(baseUrl: string, q?: string): Promise<LibraryEntry[]> {
+  const params = new URLSearchParams({ limit: String(PAGE_LIMIT) });
+  if (q) params.set('q', q);
+  const r = await fetch(`${baseUrl}/api/library/entries?${params}`);
   if (!r.ok) throw new Error(`library api returned ${r.status}`);
   const body = (await r.json()) as unknown;
   // Backend may return either a raw array or an envelope `{entries:
@@ -47,6 +60,18 @@ async function fetchEntries(baseUrl: string): Promise<LibraryEntry[]> {
     return envelope.entries ?? envelope.items ?? [];
   }
   return [];
+}
+
+async function fetchEntryById(baseUrl: string, id: string): Promise<LibraryEntry> {
+  const r = await fetch(`${baseUrl}/api/library/entries/${encodeURIComponent(id)}`);
+  if (!r.ok) throw new Error(`library entry ${id} returned ${r.status}`);
+  return (await r.json()) as LibraryEntry;
+}
+
+async function resolve(baseUrl: string, id: string, title: string): Promise<LibraryEntry | null> {
+  if (id) return fetchEntryById(baseUrl, id);
+  const matches = await fetchEntries(baseUrl, title);
+  return resolveByTitle(matches.length ? matches : await fetchEntries(baseUrl), title);
 }
 
 // Three-tier title resolution shared by both pickers. Exact title
@@ -74,8 +99,7 @@ function resolveByTitle(entries: LibraryEntry[], title: string): LibraryEntry | 
 export async function pickShowcaseTrack(
   baseUrl: string,
 ): Promise<LibraryEntry | null> {
-  const entries = await fetchEntries(baseUrl);
-  return resolveByTitle(entries, SHOWCASE_TITLE);
+  return resolve(baseUrl, SHOWCASE_ID, SHOWCASE_TITLE);
 }
 
 /**
@@ -88,8 +112,7 @@ export async function pickShowcaseTrack(
 export async function pickNotationTrack(
   baseUrl: string,
 ): Promise<LibraryEntry | null> {
-  const entries = await fetchEntries(baseUrl);
-  return resolveByTitle(entries, NOTATION_TITLE);
+  return resolve(baseUrl, NOTATION_ID || SHOWCASE_ID, NOTATION_TITLE);
 }
 
 /**
