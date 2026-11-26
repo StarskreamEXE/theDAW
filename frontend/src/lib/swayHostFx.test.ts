@@ -84,7 +84,7 @@ const worklets: [unknown, string][] = [];
 
 const catalog = swayHostApi.catalog();
 assert.deepEqual(catalog.map((e) => e.id), RACK_EFFECTS.map((d) => d.id), 'the catalog is every rack effect, in rack order');
-assert.equal(catalog.length, 19);
+assert.equal(catalog.length, 20);
 for (const e of catalog) {
   assert.ok(e.name && e.params.length > 0, `${e.id} has a name and parameters`);
   for (const p of e.params) {
@@ -97,7 +97,7 @@ for (const e of catalog) {
 const filterType = catalog.find((e) => e.id === 'ares')?.params.find((p) => p.key === 'filterType');
 assert.deepEqual(filterType?.values, [0, 0.4, 0.6, 0.8, 1], 'an option carries the value it sets');
 assert.equal(catalog.find((e) => e.id === 'reverb')?.mix, 'wet');
-assert.equal(JSON.parse(JSON.stringify(catalog)).length, 19, 'the catalog is plain data');
+assert.equal(JSON.parse(JSON.stringify(catalog)).length, 20, 'the catalog is plain data');
 
 /* ── build: all nineteen, on a context this module did not create ──────────── */
 

@@ -1,4 +1,5 @@
 import type { RackEffectInstance } from '../../lib/rackEffects';
+import { addWorkletModule } from '../../lib/audioWorkletSupport';
 import { VOID_DEFAULTS, VOID_PARAMS } from './schema';
 import type { AutomationPoint, VoidEvent, VoidParams, VoidRuntime, VoidTelemetry } from './types';
 
@@ -23,9 +24,7 @@ export function cleanVoidParams(raw: VoidParams): VoidParams {
 export function ensureVoidModule(ctx: BaseAudioContext): Promise<void> {
   let promise = loadCache.get(ctx);
   if (!promise) {
-    promise = ctx.audioWorklet
-      ? ctx.audioWorklet.addModule(`${voidAssetBase}void.worklet.js`)
-      : Promise.reject(new Error('VOID requires AudioWorklet in a secure Electron/HTTPS/localhost context'));
+    promise = addWorkletModule(ctx, `${voidAssetBase}void.worklet.js`);
     loadCache.set(ctx, promise);
     void promise.catch(() => loadCache.delete(ctx));
   }

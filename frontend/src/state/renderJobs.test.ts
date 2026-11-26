@@ -662,6 +662,7 @@ async function main(): Promise<void> {
       'reverb',      // (a)   the tail rings for up to 8 s
       'delay',       // (a)   the feedback line holds up to 2 s at up to 0.95
       'ares',        // (a)(c) delay + reverb + granular + gate in one box
+      'gantasmo_void', // (a)(c) feedback delay; LFOs and step sequencer re-phase
     ];
     assert.deepEqual(
       RACK_EFFECTS.filter((d) => d.chunkUnsafe).map((d) => d.id),

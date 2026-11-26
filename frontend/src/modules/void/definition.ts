@@ -12,4 +12,6 @@ export const VOID_EFFECT: RackEffectDef = {
     { label: 'Ritual pulse', values: { ...VOID_DEFAULTS, filterOn: 1, cutoff: 900, resonance: 2, drive: 9, lfo1Sync: 1, lfo1Division: .5, r0src: 1, r0dst: 1, r0on: 1, r0amt: .35 } },
   ],
   xy: [{ label: 'Filter', x: 'cutoff', y: 'resonance' }],
+  // (a)(c): a feedback delay line, plus dual LFOs and a step sequencer whose phase is the effect.
+  chunkUnsafe: true,
 };
