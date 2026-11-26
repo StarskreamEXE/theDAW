@@ -58,7 +58,7 @@ export const theDAW_ACTION_TYPES = new Set([
     'editor_set_bpm',
     'editor_set_loop',
     'editor_add_marker',
-    // Notes — piano-roll clips, edited as notes and re-bounced.
+    // Notes — piano-roll clips, edited as notes (a clip holding rendered audio re-renders).
     'editor_quantize_clip',
     'editor_get_notes',
     'editor_set_notes',
@@ -69,11 +69,18 @@ export const theDAW_ACTION_TYPES = new Set([
     'editor_fix_overlaps',
     'editor_filter_notes',
     'editor_set_clip_instrument',
+    // Roll parts: a MIDI clip as one part of a score.
+    'editor_create_midi_clip',
+    'editor_list_roll_parts',
+    'editor_get_roll_part',
+    'editor_set_roll_part',
     // Tempo and time.
     'editor_set_clip_source_bpm',
     'editor_stretch_clip',
     'editor_detect_tempo',
     'editor_set_time_signature',
+    'editor_set_meter_map',
+    'editor_get_meter_map',
     'editor_nudge_clip',
     // Transport.
     'editor_play',
@@ -89,6 +96,8 @@ export const theDAW_ACTION_TYPES = new Set([
     'editor_reverse_clip',
     'editor_normalize_clip',
     'editor_bounce_clip',
+    // The arrangement's notes as one MIDI file (Save As).
+    'editor_export_midi',
     // Selection and grid.
     'editor_select_clips',
     'editor_select_range',
@@ -99,6 +108,13 @@ export const theDAW_ACTION_TYPES = new Set([
     'editor_reorder_tracks',
     'editor_duplicate_track',
     'editor_freeze_track',
+    // Templates.
+    'editor_add_symphony_template',
+    // A track's VST3 instrument slot, the user's sound banks and the project tuning.
+    'editor_set_track_instrument',
+    'editor_list_sound_banks',
+    'editor_load_sound_bank',
+    'editor_set_tuning',
     // Analysis (backend DSP).
     'editor_analyze_clip',
     'editor_compare_timing',
@@ -120,6 +136,19 @@ export const theDAW_ACTION_TYPES = new Set([
     'dj_automix',
     'dj_transition_now',
     'dj_set_next',
+    // Composer: the piano roll's COMPOSE backends (orb-kit/composerTools).
+    'composer_plan',
+    'composer_check',
+    'composer_form',
+    'composer_species',
+    'composer_canon',
+    'composer_fugue',
+    'composer_styles',
+    'composer_profile',
+    // Scores: import a score file, search and open the music21 corpus.
+    'notation_import',
+    'notation_corpus_search',
+    'notation_corpus_open',
 ]);
 
 /** Validate an arbitrary parsed object (e.g. from a scraped <action> block)

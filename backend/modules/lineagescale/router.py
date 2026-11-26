@@ -480,8 +480,10 @@ def _summary_sync(db: Any) -> dict[str, Any]:
 async def get_summary() -> dict[str, Any]:
     """The library's lineage in one object.
 
-    ``full_view_ok`` is the honest answer to "can the old whole-library
-    drawing work here": below 2,000 linked songs, yes. ``revision`` is the
+    ``full_view_ok`` says whether LEARN opens the old whole-library drawing
+    by default: at or below ``full_view_limit`` linked songs (2,000), yes.
+    ``full_view_limit`` is sent so the UI's warning quotes the number that
+    decided. ``revision`` is the
     identity of the link signature (see :class:`_LinkSignature`) -- compare
     it for equality, never for order.
 
@@ -690,6 +692,9 @@ async def get_relatives(
 #: seconds of quiet is enough that this is not competing with any of it, and
 #: still far inside the time it takes a user to reach the LEARN tab.
 WARM_DELAY_SEC = 5.0
+#: How long a warm waits for a running search index build before it runs
+#: its pass anyway (a build of a very large library takes minutes).
+WARM_BUILD_WAIT_SEC = 3600.0
 
 #: The thread :func:`start_warm_thread` last spawned. Diagnostics, and the
 #: handle a test joins instead of sleeping.
@@ -733,6 +738,10 @@ def warm_stats_cache() -> bool:
         if db is None:
             log.info("lineagescale: warm skipped, no library database")
             return False
+        # After the search index build, never beside it: two passes over the
+        # whole library at once starve the request threads of the
+        # interpreter (LibraryDB.wait_for_search_build).
+        db.wait_for_search_build(timeout=WARM_BUILD_WAIT_SEC)
         with _Snapshot(db) as snap:
             if not snap.isolated:
                 log.info(

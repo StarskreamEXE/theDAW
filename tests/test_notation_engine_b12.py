@@ -29,8 +29,8 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-import mido  # type: ignore[import]
-import pretty_midi  # type: ignore[import]
+import mido
+import pretty_midi
 import pytest
 
 from backend.modules.library.db import LibraryDB
@@ -230,13 +230,17 @@ def test_beatsaber_info_dat_credits_the_chart_artist_not_the_global_composer(
 
 
 def test_capabilities_formats_matches_what_export_accepts() -> None:
+    from backend.modules.notation import router as notation_router
+
     caps = engine.capabilities()
     # These are artifact *kinds* this module already produces some other way
-    # (a registered MIDI, a note chart's raw dict, a tab arrangement), never
-    # an /export target (_EXT_FOR_FORMAT in router.py has no entry for any of
-    # them) -- advertising them here promised a conversion the route then
-    # rejected with 422.
-    assert "midi" not in caps["formats"]
+    # (a note chart's raw dict, a tab arrangement), never an /export target
+    # (_EXT_FOR_FORMAT in router.py has no entry for either) -- advertising
+    # them here promised a conversion the route then rejected with 422.
+    # "midi" is advertised because /export now takes it: the score written
+    # as MIDI at sounding pitch.
+    assert "midi" in caps["formats"]
+    assert "midi" in notation_router._EXT_FOR_FORMAT
     assert "json" not in caps["formats"]
     assert "alphatex" not in caps["formats"]
     # Chord tracks are built through their own POST /{entry_id}/chords route,
@@ -253,11 +257,15 @@ def test_capabilities_formats_matches_what_export_accepts() -> None:
 def test_capabilities_formats_matches_router_export_targets(monkeypatch) -> None:
     """caps["formats"] must equal exactly the keys router.py's /export route
     accepts (_EXT_FOR_FORMAT), with pdf/svg present only when an engraver is
-    available -- proven both ways by monkeypatching engraver detection."""
+    available and audio only with MuseScore 4 and Muse Sounds -- proven both
+    ways by monkeypatching engraver and MuseScore detection."""
+    from backend.modules.notation import musescore_render
     from backend.modules.notation import router as notation_router
 
-    always_on = set(notation_router._EXT_FOR_FORMAT) - {"pdf", "svg"}
+    always_on = set(notation_router._EXT_FOR_FORMAT) - {"pdf", "svg", "audio"}
 
+    missing = {"found": False, "path": None, "muse_sounds": False, "reason": "x"}
+    monkeypatch.setattr(musescore_render, "musescore_status", lambda: missing)
     monkeypatch.setattr(engine, "musescore_binary", lambda: None)
     monkeypatch.setattr(
         engine.pdf_render, "available", lambda: {"ok": False, "node": None}
@@ -265,6 +273,8 @@ def test_capabilities_formats_matches_router_export_targets(monkeypatch) -> None
     caps_no_engraver = engine.capabilities()
     assert set(caps_no_engraver["formats"]) == always_on, caps_no_engraver["formats"]
 
+    ready = {"found": True, "path": "mscore", "muse_sounds": True, "reason": ""}
+    monkeypatch.setattr(musescore_render, "musescore_status", lambda: ready)
     monkeypatch.setattr(engine, "musescore_binary", lambda: "mscore")
     caps_with_engraver = engine.capabilities()
     assert set(caps_with_engraver["formats"]) == set(notation_router._EXT_FOR_FORMAT), (
@@ -1057,7 +1067,7 @@ def test_part_scoped_notechart_source_path_is_not_the_staging_scratch_name(
 
 
 def _write_two_part_musicxml_file(path: Path) -> None:
-    from music21 import clef, meter, note, stream  # type: ignore[import]
+    from music21 import clef, meter, note, stream
 
     score = stream.Score()
     for index, (name, pitches, part_clef) in enumerate(
@@ -2703,7 +2713,7 @@ def test_only_write_musicxml_calls_the_music21_musicxml_writer() -> None:
     allowlist = {
         (
             "arrangers/score_arrange.py",
-            457,
+            721,
             "out",
             "write",
         ): "pretty_midi.write (MIDI, not MusicXML)",
@@ -2715,19 +2725,19 @@ def test_only_write_musicxml_calls_the_music21_musicxml_writer() -> None:
         ): "xml.etree.ElementTree.write (title/composer backfill patch)",
         (
             "engine.py",
-            1445,
+            1485,
             "tree",
             "write",
         ): "xml.etree.ElementTree.write (stage_parts scratch file)",
         (
             "engine.py",
-            1866,
+            1929,
             "tree",
             "write",
         ): "xml.etree.ElementTree.write (MuseScore re-credit scratch file)",
         (
             "engine.py",
-            1546,
+            1590,
             "shutil",
             "move",
         ): (
@@ -2736,13 +2746,13 @@ def test_only_write_musicxml_calls_the_music21_musicxml_writer() -> None:
         ),
         (
             "engine.py",
-            2223,
+            2290,
             "output_path",
             "write_text",
         ): "Path.write_text (ABC export, plain text -- not MusicXML)",
         (
             "engine.py",
-            2525,
+            2688,
             "output_path",
             "write_text",
         ): "Path.write_text (alphaTex export, plain text -- not MusicXML)",
@@ -2766,13 +2776,13 @@ def test_only_write_musicxml_calls_the_music21_musicxml_writer() -> None:
         ): "zipfile.ZipFile.write (packaging the .zip level)",
         (
             "exporters/chordtrack.py",
-            224,
+            257,
             "output_path",
             "write_text",
         ): "Path.write_text (chord-track JSON export, not MusicXML)",
         (
             "exporters/chordtrack.py",
-            612,
+            721,
             "log_emission[0]",
             "copy",
         ): (
@@ -2783,16 +2793,26 @@ def test_only_write_musicxml_calls_the_music21_musicxml_writer() -> None:
         ),
         (
             "exporters/notechart.py",
-            1608,
+            1674,
             "output_path",
             "write_text",
         ): "Path.write_text (note-chart JSON export, not MusicXML)",
         (
             "router.py",
-            1045,
+            1365,
             "tree",
             "write",
         ): "xml.etree.ElementTree.write (chords route XML patch)",
+        (
+            "score_import.py",
+            215,
+            "tree",
+            "write",
+        ): (
+            "xml.etree.ElementTree.write (drops music21's placeholder composer "
+            "from a sheet _write_musicxml already wrote and validated; the "
+            "result is parsed again before it replaces the file)"
+        ),
     }
     violations, seen_allowlist_keys = _scan_unguarded_writer_calls(
         package_dir, allowlist
@@ -2895,15 +2915,15 @@ def test_scan_flags_unguarded_shutil_move_but_allows_listed_one(
     assert violations and "shutil" in violations[0] and "move" in violations[0]
 
     real_allowlist = {
-        ("engine.py", 1546, "shutil", "move"): "allowed stage_parts move",
+        ("engine.py", 1590, "shutil", "move"): "allowed stage_parts move",
     }
     real_violations, real_seen = _scan_unguarded_writer_calls(
         Path(engine.__file__).parent, real_allowlist
     )
-    assert not any(v.startswith("engine.py:1546") for v in real_violations), (
+    assert not any(v.startswith("engine.py:1590") for v in real_violations), (
         real_violations
     )
-    assert ("engine.py", 1546, "shutil", "move") in real_seen
+    assert ("engine.py", 1590, "shutil", "move") in real_seen
 
 
 # ---------------------------------------------------------------------------
@@ -2964,8 +2984,8 @@ def test_strip_score_metadata_cleans_every_text_field_before_writing(
     caller stamps movementName/movementNumber/lyricist/copyright itself
     (only title/composer are ever set); the audit set them directly on
     ``score.metadata`` to verify the strip covers the whole field set."""
-    import music21  # type: ignore[import]
-    from music21.metadata import Metadata  # type: ignore[import]
+    import music21
+    from music21.metadata import Metadata
 
     score = music21.stream.Score()
     part = music21.stream.Part()
@@ -3081,7 +3101,7 @@ def test_write_musicxml_atomic_replace_failure_leaves_no_leaked_temp(
     leave the artifact directory with NO file at all (no destination, since
     none existed yet, and no leftover ``.<uuid>.musicxml`` temp) -- not a
     leaked temp that a later scan could pick up as a real artifact."""
-    import music21  # type: ignore[import]
+    import music21
 
     score = music21.stream.Score()
     part = music21.stream.Part()
@@ -3109,7 +3129,7 @@ def test_write_musicxml_score_write_failure_leaves_no_leaked_temp(
     raising must not leave a leaked temp file (there is nothing to unlink
     from music21's own writer in this case, but the guard must not choke
     when ``written_path`` was never reassigned from ``tmp``)."""
-    import music21  # type: ignore[import]
+    import music21
 
     score = music21.stream.Score()
     part = music21.stream.Part()

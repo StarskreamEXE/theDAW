@@ -81,6 +81,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import functools
 import json
 import logging
 import os
@@ -96,9 +97,16 @@ from typing import Any, Optional
 
 from backend.lib import paths
 from backend.lib.launch_token import child_env
+from backend.lib.procs import is_zombie
+from backend.lib.stamps import IncreasingClock
 from backend.modules.vst.path_policy import PluginPathError, check_plugin_path
 
 log = logging.getLogger(__name__)
+
+# A session's started_at, strictly increasing: list() orders sessions newest
+# first by it, and two opened in one 15.6 ms tick of Windows' clock tied and
+# listed oldest first (backend/lib/stamps.py).
+_session_stamp = IncreasingClock()
 
 __all__ = [
     "DEAD_SESSION_TTL",
@@ -157,7 +165,9 @@ EXIT_CODE_MEANINGS: dict[int, str] = {
 }
 
 _HOST_BINARY = "thedaw-vst-host.exe" if sys.platform == "win32" else "thedaw-vst-host"
-_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+_NO_WINDOW = (
+    getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+)
 
 
 def default_host_path() -> Path:
@@ -187,6 +197,10 @@ def _idle_timeout_sec() -> int:
         if 0 <= value <= 86400:
             return value
     return 120
+
+
+#: What the host writes when no class in the plugin file has the requested name.
+NO_CLASS_NAMED = "no plugin named '"
 
 
 class LiveHostError(RuntimeError):
@@ -230,7 +244,9 @@ def pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    return True
+    # A child that exited and was not reaped yet still answers signal 0 on
+    # Linux and macOS; a zombie runs nothing, so it is gone.
+    return not is_zombie(pid)
 
 
 def _close_quietly(handle: Any) -> None:
@@ -455,10 +471,11 @@ def _validate_plugin(plugin_path: Any) -> str:
     ``plugin_path`` is browser-supplied, untrusted input, so it goes through
     ``path_policy.check_plugin_path`` first (R5-2): the raw text must name a
     ``.vst3`` file or bundle, must not be a network/device path (UNC paths
-    included), and must resolve inside one of the scanned VST3 roots — the
-    same directories the scanner itself offers in the UI. Only after that
+    included), and must sit inside one of the scanned VST3 roots — the
+    same directories the scanner itself offers in the UI, a plugin linked
+    into one of them included (``path_policy.is_allowed``). Only after that
     does existence get checked; ``check_plugin_path`` validates shape and
-    containment without touching the filesystem.
+    containment and never asks whether the plugin itself exists.
     """
     raw = str(plugin_path or "").strip()
     if not raw:
@@ -780,16 +797,35 @@ class LiveSessionManager:
                     f"Too many live VST plugins: {alive} of {self.max_sessions} "
                     f"allowed. Close one, or raise {MAX_SESSIONS_ENV_VAR}.",
                 )
-            return self._spawn_locked(
+            spawn = functools.partial(
+                self._spawn_locked,
                 host=host,
                 chain_entry_id=entry_id,
                 plugin=plugin,
-                plugin_name=plugin_name,
                 sample_rate=sample_rate,
                 block_size=block_size,
                 channels=channels,
                 state_bytes=state_bytes,
             )
+            try:
+                return spawn(plugin_name=plugin_name)
+            except LiveHostError as exc:
+                # A chain names its plugin after the file it came from
+                # ("FreeGain"), which need not be the name the plugin gives
+                # itself ("Free Gain"). When the file holds no class by that
+                # name, the file's own effect is the one that was picked.
+                if not plugin_name or NO_CLASS_NAMED not in exc.detail:
+                    raise
+                log.info(
+                    "vst.live: %s has no class named %r; starting its own effect",
+                    Path(plugin).name,
+                    plugin_name,
+                )
+                session = spawn(plugin_name=None)
+            # Asked for under that name: the next create for this entry with
+            # the same name is the same plugin, not a swap.
+            session.plugin_name = plugin_name
+            return session
 
     def _spawn_locked(
         self,
@@ -859,7 +895,7 @@ class LiveSessionManager:
             str(native_log_path),
         ]
 
-        started_at = time.time()
+        started_at = _session_stamp()
         log_handle = None
         try:
             log_handle = open(log_path, "ab")

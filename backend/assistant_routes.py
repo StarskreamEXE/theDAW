@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Any, List, Optional
 
 import httpx
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
@@ -60,6 +60,7 @@ from pydantic import BaseModel
 # backend/modules/assistant/claude_session.py with the rest of the spawn path,
 # so the launch-token exclusion belongs in that module's _spawn_proc now.
 from backend.modules.assistant import claude_session, permissions
+from backend.lib.cross_site import require_loopback_or_launch_token
 from backend.modules.assistant.mcp_relay import registry as relay_registry
 from backend.modules.assistant.mcp_relay import router as _mcp_relay_core_router
 from backend.modules.assistant.tool_catalog import PROVIDER_TOOLS, thedaw_mcp_tools
@@ -159,37 +160,58 @@ Available actions:
 - `get_status` — Query current generation status. No payload needed.
 
 EDIT arrangement actions (the current tracks/clips/playhead are in `editorState` of the app context; use the ids from there).
-`editorState` is the live arrangement: every clip carries `kind` — `"midi"` (a piano-roll clip: editable note list, `noteCount`, `instrumentProgram` GM 0-127, `sourceBpm`) or `"audio"` (waveform) — and every track carries `kind` (`midi` / `audio` / `mixed` / `empty`), `instrumentProgram`, `fxChain`, `armed`, `frozen`. It also has `snap`, `tool`, `markers`, `masterFxChain`, `automationLaneCount`. MIDI clips are pre-rendered to audio for playback, so NEVER decide a track is audio from its label — read `kind`.
+`editorState` is the live arrangement: every clip carries `kind` — `"midi"` (a piano-roll clip: editable note list, `noteCount`, `instrumentProgram` GM 0-127, `sourceBpm`) or `"audio"` (waveform) — and every track carries `kind` (`midi` / `audio` / `mixed` / `empty`), `instrumentProgram`, `drums` (true: a drum track, whose `instrumentProgram` is a drum kit number), `fxChain`, `armed`, `frozen`. It also has `snap`, `tool`, `markers`, `masterFxChain`, `automationLaneCount`. MIDI clips are pre-rendered to audio for playback, so NEVER decide a track is audio from its label — read `kind`.
 - `editor_get_state` — The same full editorState (tracks with kind, clips with kind/noteCount/instrumentProgram, markers, snap, loop). Payload: `{}`
 - `editor_add_track` — Add a track. Payload: `{"name": "optional"}`
 - `editor_remove_track` — Remove a track AND its clips (asks the user to confirm). Payload: `{"track_id": "id or name"}`
-- `editor_set_track` — Update a track. Payload: `{"track_id": "...", "volume?": 0..1, "pan?": -1..1, "mute?": bool, "solo?": bool, "name?": "...", "armed?": bool, "instrument_program?": 0..127, "frozen?": false}`. `frozen: false` unfreezes; `frozen: true` is refused (freeze from the EDIT track header).
+- `editor_set_track` — Update a track. Payload: `{"track_id": "...", "volume?": 0..1, "pan?": -1..1, "mute?": bool, "solo?": bool, "name?": "...", "armed?": bool, "instrument_program?": 0..127, "drums?": bool, "frozen?": false}`. `frozen: false` unfreezes; `frozen: true` is refused (freeze from the EDIT track header). `drums` says what `instrument_program` is: `true` makes a drum track and reads it as a drum kit (0 = Standard), `false` a melodic track and a General MIDI program; changing the kind clears the clips' own programs. Omit `drums` to keep the track's kind.
 - `editor_move_clip` — Move a clip in time and/or across tracks. Payload: `{"clip_id": "...", "start_sec?": 12.5, "track_id?": "..."}`
 - `editor_remove_clip` — Delete a clip (asks the user to confirm). Payload: `{"clip_id": "..."}`
 - `editor_split_clip` — Split a clip at a timeline position inside it. Payload: `{"clip_id": "...", "at_sec": 8.0}`
 - `editor_select_clip` — Select a clip. Payload: `{"clip_id": "..."}`
 - `editor_set_playhead` — Move the playhead. Payload: `{"seconds": 0}`
-- `editor_set_bpm` — Set the arrangement BPM (20-400). Payload: `{"bpm": 120}`
+- `editor_set_bpm` — Set the arrangement BPM (20-300, a fraction is kept). Payload: `{"bpm": 120}`
 - `editor_set_loop` — Toggle/set the loop region. Payload: `{"enabled": true, "start_sec?": 0, "end_sec?": 8}`
 - `editor_add_marker` — Drop a timeline marker. Payload: `{"seconds": 16, "name": "optional"}`
 
-Note editing (piano-roll clips only — a clip with `kind: "midi"`). These edit the note list and re-bounce the clip's audio, so playback and exports stay in step. A re-bounce writes the FULL rendered length, so a clip that had been trimmed grows back; the result says so when the length moved. Every `*_id` argument also accepts the object's exact label/name.
+Note editing (piano-roll clips only — a clip with `kind: "midi"`). These edit the note list, and the piano roll opens with the edit. A MIDI clip with an instrument plays live on EDIT's synths and renders its audio when an export needs it; a clip that holds rendered audio (or has no instrument) is re-rendered by a note edit. A note edit resets the clip to its whole grid, so a clip that had been trimmed grows back; the result says so when the length moved. Every `*_id` argument also accepts the object's exact label/name.
 - `editor_get_notes` — Read the note list: `{id, note (pitch 0-127), step (16ths from the clip start), length, velocity}`. Payload: `{"clip_id": "..."}`
 - `editor_set_notes` — Replace the note list wholesale. Payload: `{"clip_id": "...", "notes": [{"note": 60, "step": 0, "length": 4, "velocity": 100, "id?": "..."}]}`
-- `editor_quantize_clip` — Snap notes to a grid. Payload: `{"clip_id": "...", "grid": "1/16"|"1/8"|"1/4"|"1/32"|"1/1"|"1/2"|"1/8T"|"1/16T"|"1/4T"|"1/8D"|"1/16D"|"1/4D", "strength?": 0..1, "swing?": -1..1, "quantize_ends?": bool}`
+- `editor_quantize_clip` — Snap notes to a grid. Payload: `{"clip_id": "...", "grid": "1/16"|"1/8"|"1/4"|"1/32"|"1/64"|"1/1"|"1/2"|"1/8T"|"1/16T"|"1/32T"|"1/4T"|"1/16Q"|"1/16S"|"1/8D"|"1/16D"|"1/4D", "strength?": 0..1, "swing?": -1..1, "quantize_ends?": bool, "groove?": "straight"|"swing8:<pct>"|"swing16:<pct>"|"group8:<pct>"|"group16:<pct>"|"inegales:60"|"ddot:8"|"ddot:4", "groove_strength?": 0..1}`. The groove is a feel laid over the grid in the clip's own meter (group8/group16 swing inside each of the bar's groups, so 7/8 3+2+2 swings per group); pct is 50-75 (66.7 is a triplet feel).
 - `editor_nudge_notes` — Shift every note in time. EXACTLY ONE unit. Payload: `{"clip_id": "...", "steps?": 0.5}` or `{"ms?": 42}` or `{"ticks?": 120}`
 - `editor_transpose_clip` — Payload: `{"clip_id": "...", "semitones": -12}`
 - `editor_scale_velocity` — Payload: `{"clip_id": "...", "factor?": 0.8, "offset?": -5, "min?": 1, "max?": 127}`
 - `editor_humanize_clip` — Payload: `{"clip_id": "...", "timing_steps?": 0.1, "velocity?": 8, "seed?": 7}`
 - `editor_fix_overlaps` — Resolve same-pitch collisions. Payload: `{"clip_id": "...", "mode": "legato"|"trim"|"dedupe"}`
 - `editor_filter_notes` — Strip blips and out-of-range notes. Payload: `{"clip_id": "...", "min_length_steps?": 0.5, "min_velocity?": 10, "min_pitch?": 21, "max_pitch?": 108, "max_gap_steps?": 32}`
-- `editor_set_clip_instrument` — Re-render a MIDI clip through a GM program. Payload: `{"clip_id": "...", "program": 33}`
+- `editor_set_clip_instrument` — Point a MIDI clip at a GM program; a clip holding rendered audio is re-rendered through it. Payload: `{"clip_id": "...", "program": 33}`
+
+Roll parts (a MIDI clip is one part of a score: one instrument, its notes with their polymeter lanes, its meter map, pickup and length; bars are 1-based):
+- `editor_create_midi_clip` — An empty part with a GM instrument (default: the instrument of the track `track_id` names), the arrangement's meters and tempo from its start bar, on a new track unless `track_id` is given. A part on `track_id` is a drum part exactly when that track is a drum track; `percussion` that disagrees with it is refused. It plays live. Payload: `{"program": 40, "start_bar": 1, "bars": 16, "track_name?": "Violin I", "percussion?": false, "track_id?": "...", "start_sec?": 0, "label?": "..."}`
+- `editor_list_roll_parts` — Every part: instrument, track, start bar, bars, note count, render state. Payload: `{}`
+- `editor_get_roll_part` — One part whole: instrument, tempo map, meter map, pickup, lanes, bends and its own notes `{id, note, step, length, velocity, lane?}`. Payload: `{"clip_id": "...", "from_bar?": 1, "to_bar?": 8}`
+- `editor_set_roll_part` — Write a part back; pass any of the fields. Payload: `{"clip_id": "...", "notes?": [{"note": 67, "step": 0, "length": 2, "velocity": 90, "lane?": 0}], "lanes?": [{"id": 1, "cycle_steps": 14, "tuplet?": {"n": 3, "m": 2}}], "meter_map?": [{"bar": 1, "meter": "7/8 3+2+2"}], "pickup_steps?": 0, "bars?": 32, "program?": 42}`
+
+Composer (the MIDI tab's piano roll, the same engines as its COMPOSE column; a write replaces the roll parts with the names it writes and keeps the rest, and the roll's undo takes it back):
+- `composer_plan` — A phrase in a key voiced in four parts (Soprano, Alto, Tenor, Bass) on the roll's meter, optionally in a composer's style; answers with the chords. Payload: `{"key": "D", "mode": "minor", "bars": 8, "cadence?": "half", "style?": "bach", "harmonic_rhythm?": "bar", "include?": ["neapolitan"], "modulate_to?": "F", "seed?": 3, "write?": true}`
+- `composer_check` — Voice-leading faults over every roll part with notes, by rule and by place. Payload: `{"key?": "D", "mode?": "minor"}`
+- `composer_form` — A whole form's movements and sections; `realize: true` voices it and writes one movement into the roll, replacing its parts, with its meter, tempo map and section markers. Payload: `{"form": "sonata"|"rondo"|"theme_and_variations"|"minuet_and_trio"|"scherzo"|"symphony", "key": "C", "mode?": "major", "bars?": 96, "tempo?": 132, "meter?": "3/4", "rondo?": "ABACA", "variations?": 4, "seed?": 0, "realize?": false, "movement?": 1}`
+- `composer_species` — Species counterpoint (1-5) above or below a cantus: one of Fux's (`preset`) or a roll part (`cantus_part`). Payload: `{"species": 2, "position": "above", "preset?": "fux_dorian", "cantus_part?": "Cantus", "key?": "D", "mode?": "dorian", "invertible?": 10, "seed?": 0}`
+- `composer_canon` — A two-voice canon. Payload: `{"key": "C", "mode?": "major", "interval": 5, "lag_beats": 4, "bars": 8, "transposition?": "diatonic", "rhythm?": "mixed", "seed?": 0}`
+- `composer_fugue` — A fugue exposition, one roll part a voice. Payload: `{"key": "C", "mode?": "minor", "voices": 3, "subject_part?": "Subject", "subject_start?": "tonic", "episodes?": 1, "countersubject?": true, "seed?": 0}`
+- `composer_styles` — The style profiles and whether each was measured or authored. Payload: `{}`
+- `composer_profile` — A style profile's numbers, counted from corpus pieces or a library score, or a shipped style's. Payload: `{"corpus": ["bach_bwv66_6_mxl"]}` or `{"entry_id": "..."}` or `{"style": "bach"}`
+- `notation_import` — Import a score written as text as a library composition. Payload: `{"filename": "tune.abc", "content": "<the whole ABC, MusicXML or kern file as text>", "into_roll?": true}`
+- `notation_corpus_search` — Search the music21 corpus. Payload: `{"query": "bach chorale", "limit?": 25}`
+- `notation_corpus_open` — Import a corpus piece as a library composition. Payload: `{"id": "bach_bwv66_6_mxl", "into_roll?": true}`
 
 Tempo and time:
 - `editor_detect_tempo` — Detect a clip's tempo on the backend. Payload: `{"clip_id": "..."}`
 - `editor_set_clip_source_bpm` — Declare the tempo a clip's media was recorded at. Does NOT stretch. Payload: `{"clip_id": "...", "bpm": 128}`
-- `editor_stretch_clip` — Time-stretch. MIDI re-renders locally; AUDIO gets a pitch-preserving backend stretch (0.25x-4x). Exactly one target. Payload: `{"clip_id": "...", "target_bpm?": 120}` or `{"target_duration_sec?": 8}` or `{"ratio?": 1.25}`
-- `editor_set_time_signature` — Payload: `{"num": 7, "den": 8}`
+- `editor_stretch_clip` — Time-stretch. MIDI takes the new tempo (re-rendered locally when it holds rendered audio or has no instrument); AUDIO gets a pitch-preserving backend stretch (0.25x-4x). Exactly one target. Payload: `{"clip_id": "...", "target_bpm?": 120}` or `{"target_duration_sec?": 8}` or `{"ratio?": 1.25}`
+- `editor_set_time_signature` — Bar 1's meter; later changes stay. Payload: `{"num": 7, "den": 8}`
+- `editor_set_meter_map` — The arrangement's meter map and/or tempo map (bars 1-based, a map passed replaces the whole map), or both taken from a MIDI clip. Payload: `{"meter_map": [{"bar": 1, "num": 4, "den": 4}, {"bar": 9, "meter": "7/8 3+2+2"}], "tempo_map": [{"bar": 1, "bpm": 96}, {"bar": 17, "bpm": 96, "curve": "linear"}, {"bar": 25, "bpm": 132}]}` or `{"adopt_clip_id": "..."}`
+- `editor_get_meter_map` — Read both maps back in full (editorState lists the first 64 entries), optionally for a bar range. Payload: `{"from_bar?": 1, "to_bar?": 64}`
 - `editor_nudge_clip` — Move a clip along the timeline; exactly one distance. Payload: `{"clip_id": "...", "delta_sec?": -0.25}` or `{"beats?": 1}` or `{"bars?": 2}`
 
 Transport:
@@ -204,17 +226,23 @@ Clips:
 - `editor_merge_clips` — Concatenate clips on ONE track; the originals are removed. Payload: `{"clip_ids": ["a", "b"]}`
 - `editor_crossfade_clips` — Same track, touching or overlapping. Payload: `{"clip_id_a": "...", "clip_id_b": "...", "overlap_sec": 0.5}`
 - `editor_reverse_clip` / `editor_normalize_clip` / `editor_bounce_clip` — Payload: `{"clip_id": "..."}`, plus `{"peak_db?": -1}` for normalize and `{"flatten?": bool}` for bounce. Reverse and normalize are audio clips only; bounce a MIDI clip with `flatten` first.
+- `editor_export_midi` — The arrangement's MIDI notes as one type-1 .mid file (a track per EDIT track, each on its channel with its program and controllers, the tempo changes and time signatures), saved through a Save As. Payload: `{"track_ids?": ["..."], "clip_ids?": ["..."], "start_sec?": 0, "end_sec?": 60, "name?": "symphony"}`; no ids takes every track as the mix plays them.
 
 Selection and grid:
 - `editor_select_clips` — Replace the selection ( `[]` clears it). Payload: `{"clip_ids": ["..."]}`
 - `editor_select_range` — Payload: `{"start_sec": 0, "end_sec": 32, "track_ids?": ["..."]}`
 - `editor_select_notes` — Payload: `{"clip_id": "...", "note_ids?": ["..."], "min_pitch?": 36, "max_pitch?": 48, "start_step?": 0, "end_step?": 16}`
-- `editor_set_snap` — Payload: `{"snap": "off"|"1/1"|"1/2"|"1/4"|"1/8"|"1/16"|"1/32"|"1/4T"|"1/8T"|"1/16T"|"1/4D"|"1/8D"|"1/16D"}`
+- `editor_set_snap` — Payload: `{"snap": "off"|"1/1"|"1/2"|"1/4"|"1/8"|"1/16"|"1/32"|"1/64"|"1/4T"|"1/8T"|"1/16T"|"1/32T"|"1/16Q"|"1/16S"|"1/4D"|"1/8D"|"1/16D"}`
 - `editor_set_tool` — Payload: `{"tool": "move"|"cut"|"split"}`
 
 Tracks:
 - `editor_reorder_tracks` — Top first; a partial list moves those to the top. Payload: `{"track_ids": ["..."]}`
 - `editor_duplicate_track` — Payload: `{"track_id": "..."}`
+- `editor_add_symphony_template` — Sixteen seated section tracks on five section buses sharing a Konzerthaus hall send, synth reverb off. Payload: `{"seating?": "american"|"european"}`
+- `editor_set_track_instrument` — A scanned VST3 instrument in a track's instrument slot, or the slot on, off or empty. Payload: `{"track_id": "...", "plugin?": "name or path", "enabled?": true, "remove?": false}`
+- `editor_list_sound_banks` — The user's sound banks, each with its bank select offset and presets. Payload: `{}`
+- `editor_load_sound_bank` — Add an .sf2, .sf3 or .dls sound bank from a file on this machine. Payload: `{"path": "C:/Sounds/Strings.sf2"}`
+- `editor_set_tuning` — The project tuning. Payload: `{"reference_hz?": 415, "temperament?": "equal"|"meantone"|"werckmeister3"|"kirnberger3"|"vallotti", "root?": "C"}`
 - `editor_freeze_track` — NOT available from here (it needs the EDIT timeline's offline renderer); it answers with the path to the freeze button. Unfreeze with `editor_set_track` and `frozen: false`.
 
 Analysis (backend DSP):
@@ -225,7 +253,7 @@ Analysis (backend DSP):
 Markers and automation:
 - `editor_remove_marker` — Payload: `{"marker_id": "id or current label"}`
 - `editor_rename_marker` — `name` is the NEW label. Payload: `{"marker_id": "...", "name": "Chorus 2"}`
-- `editor_add_automation_lane` — Payload: `{"kind": "trackVolume"|"trackPan"|"trackFx"|"masterFx", "track_id?": "...", "entry_id?": "...", "param_key?": "..."}`
+- `editor_add_automation_lane` — Payload: `{"kind": "trackVolume"|"trackPan"|"trackFx"|"masterFx"|"trackMidiCc", "track_id?": "...", "entry_id?": "...", "param_key?": "..."}` (trackMidiCc: `param_key` is the controller number, 1/7/10/11/64/74/91, values 0-127)
 - `editor_set_automation_points` — Payload: `{"lane_id": "...", "points": [{"t": 0, "v": 0.8}, {"t": 8, "v": 0.2}]}`
 
 Safety net — use these, they are cheap:
@@ -295,7 +323,7 @@ When the selected provider is Claude Code, you are not only a chat assistant. Yo
 
 ### Self-enhancement — extending your own tool surface
 - You are allowed to extend your own capabilities. When the user wants something no DAW tool covers, you may add the tool: declare it in `backend/modules/assistant/tool_catalog.py`, implement the browser handler in `frontend/src/orb-kit/actionHandlers.ts`, give it a tier in `frontend/src/orb-kit/tool-tiers.ts`, surface any new state it needs in `frontend/src/orb-kit/appContext.ts`, and wire the routing in `backend/assistant_routes.py`.
-- Touching your own surface ALWAYS prompts the user, in every mode except readonly (where it is denied). That is deliberate. Never try to route around it.
+- Editing your own surface ALWAYS prompts the user, in every mode except readonly (where it is denied). That is deliberate. Never try to route around it, and never change your own surface through a shell command.
 - Explain the new tool BEFORE you edit: what it will do, which files it touches, and what the user will be able to ask for once it exists. Then make the edit.
 - After a backend Python edit, tell the user the backend restarts to pick the change up, and that this conversation resumes on their next message — the session is re-established for them automatically.
 
@@ -319,11 +347,100 @@ When the selected provider is Claude Code, you are not only a chat assistant. Yo
 - Keep the user informed about major tool activity — one short line each, not a transcript.
 """
 
+# The one line of CLAUDE_CODE_SYSTEM_PROMPT that depends on the app setting
+# "Use my Claude settings and MCP servers" (settings `assistant.
+# use_user_claude_config`). The constant carries the ISOLATED wording;
+# _claude_code_system_block swaps in the other one when the setting is on, so
+# the model is never told its MCP surface is narrow while the user's own
+# servers, CLAUDE.md, skills and allow rules are loaded.
+CLAUDE_MCP_SURFACE_ISOLATED = (
+    "- Your MCP surface is deliberately narrow: the `thedaw` relay server, plus the "
+    "underfit trainer when that profile is active. The user's global MCP servers are "
+    "NOT loaded into this session."
+)
+CLAUDE_MCP_SURFACE_USER_CONFIG = (
+    "- This session loads the user's own Claude Code setup: their MCP servers, "
+    "settings, CLAUDE.md, skills and agents, next to the `thedaw` relay server (plus "
+    "the underfit trainer when that profile is active). In accept_edits and trusted "
+    "modes, a command or tool the user's own allow rules match runs without a "
+    "permission prompt; in ask mode it asks first unless the user marked that rule "
+    "always allow. Such a command is not checked against your own surface, so "
+    "never use one to change it."
+)
+
+
+def _claude_code_system_block(system_block: str, use_user_config: bool) -> str:
+    """``system_block`` with its MCP-surface line matching this session's setup."""
+    if not use_user_config:
+        return system_block
+    return system_block.replace(
+        CLAUDE_MCP_SURFACE_ISOLATED, CLAUDE_MCP_SURFACE_USER_CONFIG
+    )
+
+
+def _claude_setup_line(use_user_config: bool) -> str:
+    """The MCP-surface line as the footer of every message to the child.
+
+    A child respawned with ``--resume`` (the user switched the setting mid-
+    conversation, or an idle child was reaped) is never re-seeded, so the
+    seed's copy of this line would go stale. The footer states the setup in
+    force NOW, next to the ``Permission mode:`` line, for the same reason.
+    """
+    line = (
+        CLAUDE_MCP_SURFACE_USER_CONFIG
+        if use_user_config
+        else CLAUDE_MCP_SURFACE_ISOLATED
+    )
+    return line.removeprefix("- ")
+
+
+def _claude_use_user_config() -> bool:
+    """The app setting "Use my Claude settings and MCP servers" (default ON).
+
+    Read on every turn, so switching it in the assistant panel takes effect on
+    the next message (claude_session respawns the child when it changes).
+    """
+    try:
+        from backend.modules.settings.router import get_store as get_settings_store
+
+        value = get_settings_store().get_value(
+            "assistant", "use_user_claude_config", True
+        )
+    except OSError as exc:
+        logger.warning(
+            "[AssistantChat] settings unreadable (%s); Claude keeps the user's own "
+            "settings and MCP servers, the default",
+            exc,
+        )
+        return True
+    return value if isinstance(value, bool) else True
+
+
+def _claude_always_allow_rules() -> tuple[str, ...]:
+    """The allow rules the user marked "always allow" (settings
+    ``assistant.always_allow_rules``). Read on every turn: a change respawns the
+    child with its new permission rules (claude_session.permission_rules)."""
+    try:
+        from backend.modules.settings.router import get_store as get_settings_store
+
+        value = get_settings_store().get_value("assistant", "always_allow_rules", [])
+    except OSError as exc:
+        logger.warning(
+            "[AssistantChat] settings unreadable (%s); in Ask mode every loaded "
+            "allow rule asks",
+            exc,
+        )
+        return ()
+    if not isinstance(value, list):
+        return ()
+    return tuple(r for r in value if isinstance(r, str))
+
 
 # Underfit-tab assistant MCP: config that registers the underfit LoRA-trainer
-# MCP (node mcp-server.cjs → underfit dashboard API on :8791, 21 tools). Loaded
-# via --mcp-config ONLY when a chat request sets assistantProfile == "underfit"
-# (see _claude_base_cmd_args), so no other assistant/coding session gets it.
+# MCP (node mcp-server.cjs → underfit dashboard API on :8791, 21 tools). Merged
+# into the session's --mcp-config ONLY when a chat request sets
+# assistantProfile == "underfit" (see _claude_extra_mcp_servers), so no other
+# assistant/coding session gets it.
 UNDERFIT_MCP_CONFIG = str(
     (Path(__file__).parent / "underfit_mcp_config.json").resolve()
 )
@@ -1132,7 +1249,9 @@ def _latest_client_system_text(messages: list) -> str:
     return ""
 
 
-def _build_claude_turn_texts(req: ChatRequest, permission_mode: str) -> tuple[str, str]:
+def _build_claude_turn_texts(
+    req: ChatRequest, permission_mode: str, setup_line: str = ""
+) -> tuple[str, str]:
     """
     Build ``(turn_text, seed_text)`` — the Foundry's ``buildClaudePrompt`` resume
     semantics.
@@ -1155,10 +1274,14 @@ def _build_claude_turn_texts(req: ChatRequest, permission_mode: str) -> tuple[st
     harmlessly.
 
     Both texts end with the ``Permission mode:`` line, because the mode can change
-    between turns and the model must answer to the one in force NOW.
+    between turns and the model must answer to the one in force NOW. The same
+    holds for ``setup_line`` (see ``_claude_setup_line``), which sits right
+    above it when given; the seed leaves it out when its system block already
+    says it.
     """
     staged = req.staged_attachments or []
     mode_line = f"Permission mode: {permission_mode}"
+    footer = f"{setup_line}\n{mode_line}" if setup_line else mode_line
     attachments = _claude_attachments_block(staged)
     last_user, last_index = _last_user_text(req.messages)
 
@@ -1170,7 +1293,7 @@ def _build_claude_turn_texts(req: ChatRequest, permission_mode: str) -> tuple[st
     turn_body = attachments + last_user
     if turn_body.strip() and app_context:
         turn_body = f"{app_context}\n\n{SEED_REQUEST_HEADER}\n{turn_body}"
-    turn_text = f"{turn_body}\n\n{mode_line}" if turn_body.strip() else ""
+    turn_text = f"{turn_body}\n\n{footer}" if turn_body.strip() else ""
 
     sections: list[str] = []
     system_block = (req.claude_system_block or "").strip()
@@ -1190,7 +1313,7 @@ def _build_claude_turn_texts(req: ChatRequest, permission_mode: str) -> tuple[st
         sections.append(SEED_HISTORY_HEADER + "\n" + "\n\n".join(history))
 
     sections.append(f"{SEED_REQUEST_HEADER}\n{attachments}{last_user}")
-    sections.append(mode_line)
+    sections.append(mode_line if setup_line in system_block else footer)
     return turn_text, "\n\n---\n\n".join(sections)
 
 
@@ -1244,7 +1367,18 @@ async def _stream_claude(req: ChatRequest, request: Optional[Request]):
         or CLAUDE_DEFAULT_PERMISSION_MODE
     )
 
-    turn_text, seed_text = _build_claude_turn_texts(req, permission_mode)
+    # Read ONCE per turn: the MCP-surface line (in the seed and in every
+    # message's footer) and the child's spawn flags must describe one setup.
+    use_user_config = _claude_use_user_config()
+    always_allow = _claude_always_allow_rules()
+    if req.claude_system_block:
+        req.claude_system_block = _claude_code_system_block(
+            req.claude_system_block, use_user_config
+        )
+
+    turn_text, seed_text = _build_claude_turn_texts(
+        req, permission_mode, _claude_setup_line(use_user_config)
+    )
     if not turn_text.strip():
         yield _sse_frame(
             {"type": "error", "message": "No prompt content found in messages"}
@@ -1286,6 +1420,8 @@ async def _stream_claude(req: ChatRequest, request: Optional[Request]):
         extra_servers=extra_servers or None,
         on_control_request=_claude_control_hook,
         fallback_model=_claude_fallback_model(model),
+        use_user_config=use_user_config,
+        always_allow=always_allow,
     )
     try:
         async for line in agen:
@@ -1382,7 +1518,32 @@ def _live_claude_session(
     return session
 
 
-@router.post("/control-response")
+def _require_this_machine_for_claude(request: Request) -> None:
+    """403 unless this machine's own UI or the desktop shell is asking.
+
+    The Claude Code child runs on the computer running theDAW, so starting
+    one (``/chat`` with the ``claude`` provider), answering its permission
+    bubbles, changing its permission mode (which respawns it) and stopping a
+    turn stay loopback-or-launch-token, the same gate ``/allow-rules`` uses.
+    A pairing token never unlocks them: a paired device may use the hosted
+    providers, which run nothing here. The refusal says why in words the
+    assistant panel can show as-is."""
+    try:
+        require_loopback_or_launch_token(request)
+    except HTTPException as e:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Claude Code runs on the computer running theDAW. Use it there, "
+                "or pick a hosted provider."
+            ),
+        ) from e
+
+
+_CLAUDE_SESSION_GATE = [Depends(_require_this_machine_for_claude)]
+
+
+@router.post("/control-response", dependencies=_CLAUDE_SESSION_GATE)
 async def claude_control_response(payload: ControlResponseRequest):
     """
     Answer a pending permission bubble.
@@ -1482,7 +1643,28 @@ async def claude_control_response(payload: ControlResponseRequest):
     }
 
 
-@router.post("/permission-mode")
+@router.get("/allow-rules", dependencies=[Depends(require_loopback_or_launch_token)])
+def get_allow_rules() -> dict:
+    """
+    The allow rules the Claude Code session loads, for the assistant panel's
+    list: each with its source (user, project or local settings file) and
+    whether the user marked it "always allow". In Ask mode the rules not
+    marked ask before they run (claude_session.permission_rules); in the other
+    modes they run as the CLI's own settings say. Loopback or the desktop
+    shell only: the rules name commands and paths on this machine.
+    """
+    use_user_config = _claude_use_user_config()
+    always = set(_claude_always_allow_rules())
+    rules = claude_session.loaded_allow_rules(use_user_config)
+    return {
+        "use_user_config": use_user_config,
+        "rules": [
+            {**entry, "always_allow": entry["rule"] in always} for entry in rules
+        ],
+    }
+
+
+@router.post("/permission-mode", dependencies=_CLAUDE_SESSION_GATE)
 async def claude_permission_mode(payload: PermissionModeRequest):
     """
     Switch a live session's permission mode.
@@ -1495,6 +1677,14 @@ async def claude_permission_mode(payload: PermissionModeRequest):
     "default" ``--permission-mode`` (see ``CLI_PERMISSION_MODES``' comment),
     so the CLI's "own view of the mode" never actually changes what it asks
     for -- it always asks the host for every non-baseline tool regardless.
+
+    decide() only sees what the CLI asks about, and the child's ask rules
+    (``claude_session.permission_rules``, passed with ``--settings``) are
+    fixed at spawn. A switch into Ask or Read-only needs ask rules the running
+    child lacks, so until it is respawned the CLI would still approve every
+    call a loaded allow rule matches. When a turn is running then, it is
+    interrupted (the child is kept, and the next turn respawns it with the new
+    rules), and ``interrupted`` tells the panel to say so.
     """
     mode = (payload.mode or "").strip()
     if mode not in CLAUDE_PERMISSION_MODES:
@@ -1508,7 +1698,20 @@ async def claude_permission_mode(payload: PermissionModeRequest):
         raise HTTPException(404, "unknown conversation")
     conversation_id = session.conversation_id
 
+    missing = claude_session.ask_rules_missing(
+        session, mode, always_allow=_claude_always_allow_rules()
+    )
     session.permission_mode = mode
+    interrupted = False
+    if missing and session.busy:
+        logger.info(
+            "[Claude] mode -> %s mid-turn conv=%s: interrupting, %d ask rule(s) "
+            "missing from the child",
+            mode,
+            conversation_id,
+            len(missing),
+        )
+        interrupted = claude_session.interrupt(conversation_id)
     cli_mode = permissions.cli_permission_mode(mode)
     acknowledged = await claude_session.send_control_request(
         conversation_id, {"subtype": "set_permission_mode", "mode": cli_mode}
@@ -1518,6 +1721,7 @@ async def claude_permission_mode(payload: PermissionModeRequest):
         "mode": mode,
         "cliMode": cli_mode,
         "acknowledged": acknowledged is not None,
+        "interrupted": interrupted,
     }
 
 
@@ -1560,7 +1764,7 @@ def _parse_context_usage(answer: Any) -> dict | None:
     }
 
 
-@router.post("/context-usage")
+@router.post("/context-usage", dependencies=_CLAUDE_SESSION_GATE)
 async def claude_context_usage(payload: ContextUsageRequest):
     """
     The live CLI's REAL context-window usage, for the orb's context meter.
@@ -1590,7 +1794,7 @@ async def claude_context_usage(payload: ContextUsageRequest):
     return {"ok": True, "usage": usage}
 
 
-@router.post("/interrupt")
+@router.post("/interrupt", dependencies=_CLAUDE_SESSION_GATE)
 async def claude_interrupt(payload: InterruptRequest):
     """Interrupt the running turn over stdin. The child is NOT killed."""
     session = _live_claude_session(payload.conversationId, payload.claudeSessionId)
@@ -3414,6 +3618,16 @@ async def chat_stream(req: ChatRequest, request: Request):
     """
     provider = req.provider or "gemini"
 
+    # The Claude provider spawns the Claude Code CLI on this machine, with
+    # this machine's files in reach and, in accept_edits and trusted modes,
+    # the power to change them and run commands. Only this machine's own UI
+    # or the desktop shell may start that; the check is on the TCP peer and
+    # the launch token, so no header a LAN script sends can pass it. The
+    # hosted providers below stay open to a paired device: they call an API
+    # with the user's key and run nothing here.
+    if provider == "claude":
+        _require_this_machine_for_claude(request)
+
     # Reject an unknown permission mode BEFORE any work: permissions.decide()
     # raises on one, and a silent fallback to "ask" would hide a client bug that
     # the user would read as "the mode dropdown does nothing". Checked against
@@ -3554,7 +3768,15 @@ async def chat_stream(req: ChatRequest, request: Request):
 # ---------------------------------------------------------------------------
 
 
-@router.post("/keys/{provider_id}/ingest")
+# The key pool holds the user's API keys. Ingesting, removing and reading
+# them back in the clear stay loopback-or-launch-token: the pool is this
+# machine's secret, and a LAN caller that sends no browser headers passed
+# every header-based check. The status routes stay open: they answer counts
+# and hash prefixes, never a key.
+_KEY_POOL_GATE = [Depends(require_loopback_or_launch_token)]
+
+
+@router.post("/keys/{provider_id}/ingest", dependencies=_KEY_POOL_GATE)
 async def ingest_keys(provider_id: str, request: Request):
     """Ingest one or more API keys (comma/newline/semicolon separated)."""
     body = await request.json()
@@ -3563,7 +3785,7 @@ async def ingest_keys(provider_id: str, request: Request):
     return {"added": added, "status": key_pool.get_pool_status(provider_id)}
 
 
-@router.delete("/keys/{provider_id}/{key_hash}")
+@router.delete("/keys/{provider_id}/{key_hash}", dependencies=_KEY_POOL_GATE)
 async def remove_key(provider_id: str, key_hash: str):
     """Remove a specific key by its hash prefix."""
     pool = key_pool._pools.get(provider_id, [])
@@ -3574,7 +3796,7 @@ async def remove_key(provider_id: str, key_hash: str):
     return {"removed": False}
 
 
-@router.delete("/keys/{provider_id}")
+@router.delete("/keys/{provider_id}", dependencies=_KEY_POOL_GATE)
 async def clear_keys(provider_id: str):
     """Clear all user-added keys for a provider."""
     key_pool.clear_provider(provider_id)
@@ -3593,8 +3815,8 @@ async def get_key_status(provider_id: str):
     return key_pool.get_pool_status(provider_id)
 
 
-@router.get("/keys/{provider_id}/raw")
+@router.get("/keys/{provider_id}/raw", dependencies=_KEY_POOL_GATE)
 async def get_raw_keys(provider_id: str):
-    """Return raw key strings for frontend sync. Local-only endpoint."""
+    """Return raw key strings for frontend sync. Answers this machine only."""
     keys = key_pool.get_raw_keys(provider_id)
     return {"provider": provider_id, "keys": keys, "count": len(keys)}

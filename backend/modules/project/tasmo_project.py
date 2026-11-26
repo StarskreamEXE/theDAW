@@ -3,7 +3,7 @@
 from __future__ import annotations
 import math
 from datetime import datetime, timezone
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class VstPluginState(BaseModel):
@@ -12,6 +12,13 @@ class VstPluginState(BaseModel):
     parameters: dict[str, float] = {}
     preset_path: str | None = None
     instance_id: str = ""
+    # The opaque base64 state the plugin's window or its live host captured:
+    # the dialled-in sound of a track or bus insert. None: the plugin opens at
+    # its defaults, which is how every file written before this field loads.
+    raw_state: str | None = None
+    # Which host captured raw_state ("thedaw", the live host, or "pedalboard"),
+    # as ChainVst.state_host. None: the default.
+    state_host: str | None = None
 
 
 class EffectChainNode(BaseModel):
@@ -23,6 +30,22 @@ class EffectChainNode(BaseModel):
     # Stable chain-entry id so controller mappings (and other references) keyed to
     # a specific FX slot survive a save/load round-trip.
     id: str | None = None
+
+
+class SidechainKey(BaseModel):
+    """A sidechain key leaving a track or a bus.
+
+    The track's or bus's post-pan signal drives the detector of the effect
+    ``entry_id`` on the rack of ``target``, a track or bus id. Stored on the
+    SOURCE, beside ``output_routing`` and ``send_amounts``, so every edge a
+    node sends is written in one place (frontend ``CONN_SIDECHAIN``). Both
+    fields default to "" and are not validated here, exactly as
+    ``FollowAction`` is not: the app's reader drops a key that names no strip
+    or no entry on it, or that would close a loop.
+    """
+
+    target: str = ""
+    entry_id: str = ""
 
 
 class Locator(BaseModel):
@@ -70,6 +93,9 @@ class ChainVst(BaseModel):
     plugin_path: str = ""
     plugin_name: str = ""
     raw_state: str | None = None
+    # Which host captured raw_state ("thedaw", the live host, or "pedalboard"):
+    # a print goes back through the host that captured it. None: the default.
+    state_host: str | None = None
 
 
 class ChainEntry(BaseModel):
@@ -98,10 +124,14 @@ class ChainEntry(BaseModel):
 class AutomationLaneTarget(BaseModel):
     """What an editor automation lane writes to (frontend ``AutomationTarget``).
 
-    ``kind`` is "trackVolume" | "trackPan" | "trackFx" | "masterFx"; the other
-    three name the track, the chain entry and the effect parameter the kind
-    needs. Not validated here on purpose, exactly as ``FollowAction`` is not:
-    storage stays tolerant so a hand-edited or older file still loads, and the
+    ``kind`` is "trackVolume" | "trackPan" | "trackFx" | "masterFx" |
+    "trackMidiCc" | "busFx"; the other three name the track, the chain entry
+    and the effect parameter the kind needs (for "trackMidiCc", ``param_key`` is
+    the MIDI controller number; for "busFx", ``track_id`` names the BUS, the
+    routing node id track ids and bus ids share; a hosted VST3's parameter is
+    ``param_key`` "p<index>", its place in the plugin's own list). Not validated
+    here on purpose, exactly as
+    ``FollowAction`` is not: storage stays tolerant so a hand-edited or older file still loads, and the
     app is the strict half — the reader drops a lane whose target names a track
     or a chain entry the loaded project does not have, rather than restoring a
     lane that writes nowhere.
@@ -256,6 +286,44 @@ class CompRegion(BaseModel):
     crossfade_sec: float = 0.0
 
 
+class SongTime(BaseModel):
+    """Where an audio clip's audio sits in a library song's own time.
+
+    ``entry_id`` is the library entry whose analysis (tempo, beats, downbeats,
+    meter) describes the audio: the entry itself for library audio, the song a
+    stem was separated from for a stem. A second of the clip's audio is
+    ``offset_sec + second * rate`` seconds of that song, so a beat match that
+    stretched the audio still reads the song's beats at the right places.
+    ``bpm`` is the song's analysed tempo when it was known.
+    """
+
+    entry_id: str
+    bpm: float | None = None
+    offset_sec: float = 0.0
+    rate: float = 1.0
+
+    @field_validator("offset_sec")
+    @classmethod
+    def _finite_offset(cls, v: float) -> float:
+        if not math.isfinite(v):
+            raise ValueError("song_time.offset_sec must be finite")
+        return v
+
+    @field_validator("rate")
+    @classmethod
+    def _positive_rate(cls, v: float) -> float:
+        if not math.isfinite(v) or v <= 0:
+            raise ValueError("song_time.rate must be a finite number above 0")
+        return v
+
+    @field_validator("bpm")
+    @classmethod
+    def _positive_bpm(cls, v: float | None) -> float | None:
+        if v is None:
+            return None
+        return v if math.isfinite(v) and v > 0 else None
+
+
 class Clip(BaseModel):
     id: str
     name: str
@@ -269,18 +337,34 @@ class Clip(BaseModel):
     audio_file_checksum: str | None = None
     sample_rate: int = 48000
     channels: int = 2
-    # Each note is a dict. A piano-roll clip's midi_notes are the notes as they
-    # sound (note, step, length, velocity), each looping lane's repeats written
-    # out, which playback renders once.
+    # Each note is a dict. midi_notes are the notes as they sound (note, step,
+    # length, velocity, and tick / ticks at 960 to the quarter when the note has
+    # them), each looping lane's repeats written out, which playback renders
+    # once. An imported DAW clip carries only these. A piano-roll clip saved by
+    # theDAW stores each note once where it can: only midi_notes when its roll
+    # notes play as written (no lanes, no bends), only roll_notes when unrolling
+    # them across the clip's lanes gives the played notes (the reader then
+    # rebuilds midi_notes), and both when neither rebuilds the other.
     midi_notes: list[dict] | None = None
     midi_file: str | None = None
     # A piano-roll clip's own notes, the same keys plus "lane" when a note sits
-    # in one of the clip's polymeter lanes; the roll loads these. Defaulted, so
-    # .tasmo files written before lanes existed still validate, with None.
+    # in one of the clip's polymeter lanes; the roll loads these. A note in
+    # either list may also carry "tick"/"ticks" (its place and length at 960
+    # PPQ, written while they agree with step/length), "channel" (1-16) and
+    # "expr" ({pressure, timbre, pitch_bend}). Every key past the first four is
+    # optional, so .tasmo files written before lanes existed still validate,
+    # with None, and a reader that knows only the first four still gets a
+    # playable note.
     roll_notes: list[dict] | None = None
     # Piano-roll clips: the grid length in 16th-note steps, the time signatures
     # by bar ([{bar, meter: {num, den, groups}}]), the steps before bar 0 and
     # the polymeter lanes ([{id, name, cycle_steps}]) the clip was bounced with.
+    # A lane limited to part of the clip adds span_start and span_end (steps;
+    # span_end None = the clip's end). A lane after A may also carry its own
+    # time: "meter_map" (the same shape as the clip's, from the lane's bar 1)
+    # and "tuplet" ({n, m}: n of its notes in the time of m of the roll's).
+    # All of these are optional keys of the lane dict, so a lane written
+    # before them loads in the roll's time over the whole clip.
     # Defaulted, so .tasmo files written before the roll had a meter still
     # validate and load with all four as None.
     total_steps: float | None = None
@@ -292,6 +376,77 @@ class Clip(BaseModel):
     # Defaulted, so .tasmo files written before the roll had pitch bend still
     # validate and load with None.
     roll_bends: list[dict] | None = None
+    # Piano-roll clips: the tempo map ([{beat, bpm, curve, fermata}], beat in
+    # quarter notes from the clip's first step, curve "linear" when the tempo
+    # ramps to the next event and left out for a step, fermata {beats, stretch}
+    # on a hold instead of a tempo change). Written only when the clip changes
+    # tempo; source_bpm is its first tempo. Defaulted, so .tasmo files written
+    # before the roll had a tempo map still validate and load with None.
+    tempo_map: list[dict] | None = None
+    # Piano-roll clips: the ruler's named markers ([{id, tick, name, kind,
+    # origin}], tick in 960ths of a quarter note from the clip's first step,
+    # kind "section" or "movement", origin "form" only on a marker a FORM
+    # section wrote at a song build). Written only when the clip has markers.
+    # Defaulted, so .tasmo files written before the roll had markers still
+    # validate and load with None.
+    roll_markers: list[dict] | None = None
+    # Piano-roll clips: the roll part the clip holds ({doc, id, order, name,
+    # program, bank, channel, color, mute, solo, instrument_id}). ``doc`` is
+    # shared by the clips of every part bounced from one roll, so opening one
+    # clip in the roll opens them all, one part each; program and channel are
+    # None when the part follows the roll's voice or takes the next free
+    # channel. Defaulted, so .tasmo files written before the roll had parts
+    # still validate and each roll clip opens as one part.
+    roll_part: dict | None = None
+    # MIDI clips: the GM program (0-127) the clip plays through when it has one
+    # of its own (None = its track's, then the global instrument) and the
+    # program its embedded audio was rendered with. source_bpm, on any clip: the
+    # tempo a MIDI clip's notes were written at, or the tempo an audio clip was
+    # tagged with (stretch-to-tempo reads it). Without them a saved arrangement
+    # reopened with every part on the global instrument and every clip at the
+    # project tempo. Defaulted, so .tasmo files written before these existed
+    # still validate and load with None.
+    instrument_program: int | None = None
+    rendered_program: int | None = None
+    # MIDI clips: whether the embedded audio was rendered on the General MIDI
+    # drum channel (rendered_program then names the kit). Defaulted, so older
+    # files load as rendered on a melodic channel.
+    rendered_percussion: bool = False
+    # MIDI clips with embedded audio: whether that render was out of date when
+    # saved (its notes, tempo, lanes, bends or grid had changed and the
+    # re-render had not landed), so the clip reopens with a stale render that
+    # EDIT renders again instead of printing old notes; and whether EDIT made
+    # the render only because the clip could not play live (no instrument, or
+    # past the last live channel), so it is dropped once the clip plays live.
+    # Defaulted, so older files open their renders as current and kept.
+    render_stale: bool = False
+    render_auto: bool = False
+    # MIDI clips: the bank select (1-127) the clip's own program is chosen in
+    # (a piano-roll part's Bank) and the bank its embedded audio was rendered
+    # in; None for bank 0, the General MIDI set. Defaulted, so older files load
+    # every clip in bank 0 as before.
+    instrument_bank: int | None = None
+    rendered_bank: int | None = None
+    # MIDI clips: the sound bank (a user SF2/SF3/DLS bank's id, see
+    # backend/modules/soundfonts) the clip's own program is picked from, with
+    # instrument_bank its bank select inside that bank. None is the bundled
+    # General MIDI bank. Defaulted, so older files load every clip on the
+    # bundled bank, the sound they were saved with.
+    instrument_bank_id: str | None = None
+    source_bpm: float | None = None
+    # Audio clips: the tempo the audio plays at after a beat match or a
+    # stretch (EDIT's SYNC and BPM readout read it), and the library entry the
+    # clip was dropped from (its analysis, beats and stems are keyed on it).
+    # Without them a reopened clip lost its tempo and SYNC skipped it.
+    # Defaulted, so older .tasmo files still validate.
+    bpm: float | None = None
+    library_entry_id: str | None = None
+    # Audio clips from a library song or one of its stems: the song whose
+    # rhythm analysis times the audio, and where the audio sits in that song's
+    # time (see SongTime). EDIT's SYNC reads the song's tempo and beats through
+    # it and "Use song tempo" lines the arrangement's bars up with the song's
+    # downbeats. Defaulted, so older .tasmo files still validate.
+    song_time: SongTime | None = None
     # Per-clip mute (the clip is skipped by playback and bounces). Defaulted so
     # .tasmo files written before this field existed still validate.
     muted: bool = False
@@ -323,7 +478,19 @@ class Clip(BaseModel):
     generation_prompt: str | None = None
     generation_seed: int | None = None
     generation_params: dict | None = None
+    # Warp anchors, [{source_sec, target_sec}] in clip-relative seconds, as
+    # theDAW writes them (frontend lib/audioWarp). An importer may store its own
+    # shape here; the reader keeps only theDAW's.
     warp_markers: list[dict] | None = None
+    # The clip's time stretch: the rate its source plays at (1 = original
+    # speed, above 1 shorter) and how the rate is realised ("repitch" rides the
+    # playback rate, "offline" is baked into the audio). And the shape of each
+    # fade ("linear", "exponential", "equal-power"). All None in files written
+    # before they were saved, which load unstretched with linear fades.
+    time_stretch_rate: float | None = None
+    stretch_mode: str | None = None
+    fade_in_curve: str | None = None
+    fade_out_curve: str | None = None
     # Alternate recordings of this clip, the comp across them, and which take
     # the clip's OWN fields currently mirror. Defaulted exactly like
     # `warp_markers` above, so a .tasmo written before takes existed still
@@ -410,6 +577,52 @@ class Track(BaseModel):
     input_routing: str | None = None
     output_routing: str | None = None
     send_amounts: dict[str, float] = {}
+    # The sidechain keys this track's signal feeds (see SidechainKey). Empty in
+    # files written before they were saved.
+    sidechain_keys: list[SidechainKey] = []
+    # The GM program (0-127) this track's MIDI clips play through when a clip
+    # has none of its own; None = the global instrument.
+    instrument_program: int | None = None
+    # A drum track: its MIDI clips play and render on the General MIDI drum
+    # channel, and instrument_program picks the kit. Defaulted, so .tasmo files
+    # written before it existed load every track as melodic.
+    is_percussion: bool = False
+    # The reverb send (CC 91, 0-127) this track's MIDI channels open with;
+    # None leaves the synth's own. Defaulted, so older files load without one.
+    synth_reverb_send: int | None = None
+    # The sound bank the track's program is picked from and its bank select
+    # there (None: the bundled General MIDI bank, bank 0). Defaulted, so older
+    # files load every track on the bundled bank.
+    instrument_bank: int | None = None
+    instrument_bank_id: str | None = None
+    # Where the track's live MIDI also goes: {port_id, port_label, channel,
+    # clock}. None keeps the track's MIDI inside theDAW. Opaque, like
+    # perform_routing: the frontend reads it (projectImport trackMidiOutOf).
+    midi_out: dict | None = None
+    # How many channels notes with per-note expression rotate across (0-15);
+    # None is the frontend's default.
+    mpe_channels: int | None = None
+    # The track plays through its MIDI out port alone, with no instrument of
+    # theDAW's. Defaulted, so older files load every track on its instrument.
+    external_only: bool = False
+    # The track's VST3 instrument slot (frontend EditorTrack.instrument): the
+    # plugin its MIDI plays through ahead of its inserts, with its captured
+    # state, in the master chains' entry shape so raw_state is kept. None:
+    # the track plays on the soundfont synths, as in every older file.
+    instrument: ChainEntry | None = None
+    # How that instrument is told a note's articulation: "keyswitch" (a note
+    # from C0 up just before it) or "uacc" (Spitfire's UACC on CC 32). None:
+    # keyswitch, as in every older file. Opaque here; the frontend checks it.
+    articulation_switch: str | None = None
+    # Arrangement folders: the folder track this track sits in (None = the
+    # root), whether this track IS a folder (a row that holds no clips), and
+    # whether a folder shows its children. Hierarchy only; routing is
+    # output_routing's. Not validated here, exactly as FollowAction is not: the
+    # reader resets a parent that names no folder or closes a loop. All
+    # defaulted, so .tasmo files written before these existed load flat.
+    parent_track_id: str | None = None
+    is_folder: bool = False
+    collapsed: bool = False
 
 
 class Bus(BaseModel):
@@ -429,6 +642,11 @@ class Bus(BaseModel):
     ``effect_chain`` is named to match ``Track`` and ``Clip`` rather than the
     frontend's ``fxChain``: one .tasmo file should not spell the same list two
     ways.
+
+    ``send_amounts`` (bus id -> linear send gain) and ``sidechain_keys`` are
+    the other edges a bus sends, exactly as a track's are. Both default to
+    empty, so a file written before they were saved loads a bus with its
+    output and nothing else.
     """
 
     id: str
@@ -436,7 +654,36 @@ class Bus(BaseModel):
     volume: float = 1.0
     mute: bool = False
     output_routing: str | None = None
+    send_amounts: dict[str, float] = {}
+    sidechain_keys: list[SidechainKey] = []
     effect_chain: list[EffectChainNode] = []
+
+
+class RollVoice(BaseModel):
+    """The piano roll's own voice: the GM program (0-127) a roll with no linked
+    EDIT clip auditions and bounces with, set from the Vocal2MIDI panel. None
+    follows the global instrument picker. The reader keeps a whole program
+    0-127 and reads anything else as None."""
+
+    program: int | None = None
+
+    @field_validator("program", mode="before")
+    @classmethod
+    def _whole_gm_program(cls, v: object) -> int | None:
+        """A whole number 0-127 (a JSON 48.0 is 48), else None.
+
+        A hand-edited or damaged ``program`` (40.5, 200, "strings", true) is a
+        roll that follows the picker, the same reading the frontend gives it
+        (projectClient gmProgramOf). Rejecting it would refuse the whole
+        project over one setting.
+        """
+        if isinstance(v, bool):
+            return None
+        if isinstance(v, float) and v.is_integer():
+            v = int(v)
+        if isinstance(v, int) and 0 <= v <= 127:
+            return v
+        return None
 
 
 class TasmoProject(BaseModel):
@@ -453,6 +700,16 @@ class TasmoProject(BaseModel):
     author: str = ""
     tempo: float = 120.0
     time_signature: list[int] = [4, 4]
+    # The EDIT arrangement's tempo map ([{beat, bpm, curve, fermata}], beat in
+    # quarter notes from timeline second 0, curve "linear" on a ramp, fermata
+    # {beats, stretch} on a hold) and meter map ([{bar, meter: {num, den,
+    # groups}}], bar 0 at timeline second 0): the shapes a piano-roll clip's
+    # tempo_map and meter_map use. `tempo` stays the start tempo and
+    # `time_signature` bar 1's meter, so a reader that knows only those opens
+    # the song at its start. None means the file was written before the
+    # arrangement had maps, and the reader uses `tempo` and `time_signature`.
+    tempo_map: list[dict] | None = None
+    meter_map: list[dict] | None = None
     sample_rate: int = 48000
     tracks: list[Track] = []
     # Mix buses. Empty for a project that routes everything straight to the
@@ -512,3 +769,12 @@ class TasmoProject(BaseModel):
     # nested shape (mirrors the frontend PerformRoutingSnapshot); see
     # performRouting.ts.
     perform_routing: dict | None = None
+    # The piano roll's own voice (see RollVoice). None means the file was
+    # written before it was saved, and the reader leaves the live roll voice
+    # alone; RollVoice(program=None) says this project's roll follows the
+    # picker, and the reader sets it so.
+    roll_voice: RollVoice | None = None
+    # The project tuning: {reference_hz, temperament, root, scala?} (the
+    # frontend's state/tuningStore tuningToTasmo). None is A = 440 in equal
+    # temperament, and what every file written before it reads as.
+    tuning: dict | None = None

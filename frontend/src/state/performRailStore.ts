@@ -11,6 +11,9 @@
  */
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import { persistStorage } from './persistStorage';
+import type { DawDevice, DawTrack } from '../lib/dawImportClient';
+import { addPerformDevice } from '../lib/performModel';
 
 export type PerformRailTab = 'routes' | 'params';
 
@@ -21,6 +24,12 @@ interface PerformRailState {
   /** Session-only: the device whose params the PARAMS tab edits. */
   selTrack: number | null;
   selDevice: number | null;
+  /** Session-only: counts the changes made to a track's device list (an effect
+   *  or a plugin put in a slot, a slot bypassed). The list lives ON the
+   *  project's track object, which is what a save writes, so a change to it is
+   *  nothing React can see and the views that list devices read this. */
+  devicesVersion: number;
+  bumpDevices: () => void;
   setOpen: (open: boolean) => void;
   setWidth: (w: number) => void;
   setTab: (tab: PerformRailTab) => void;
@@ -36,6 +45,8 @@ export const usePerformRailStore = create<PerformRailState>()(
       tab: 'routes',
       selTrack: null,
       selDevice: null,
+      devicesVersion: 0,
+      bumpDevices: () => set((s) => ({ devicesVersion: s.devicesVersion + 1 })),
       setOpen: (open) => set({ open }),
       setWidth: (w) => set({ width: Math.round(Math.max(208, Math.min(440, w))) }),
       setTab: (tab) => set({ tab }),
@@ -43,6 +54,7 @@ export const usePerformRailStore = create<PerformRailState>()(
     }),
     {
       name: 'thedaw-perform-rail-v1',
+      storage: persistStorage(),
       // v2 forces the closed default once onto profiles that briefly stored
       // the v1 open-by-default state; explicit choices persist from then on.
       version: 2,
@@ -71,3 +83,31 @@ export const registerPerformChainPush = (fn: ChainPush | null): void => {
 export const pushPerformDeviceParams: ChainPush = (trackIndex, deviceIndex, params) => {
   chainPush?.(trackIndex, deviceIndex, params);
 };
+
+type ChainSync = (trackIndex: number) => void;
+
+let chainSync: ChainSync | null = null;
+
+/** DawSessionGrid registers the function that re-wires one column's live chain
+ *  to its track's current device list (null on unmount). */
+export const registerPerformChainSync = (fn: ChainSync | null): void => {
+  chainSync = fn;
+};
+
+/** Build a column's live chain if it has none yet, and re-wire it to the
+ *  track's current devices: a device just put in a slot starts processing, a
+ *  hosted plugin's host starts, a bypassed one is routed around. A no-op when
+ *  the grid is not mounted. */
+export const syncPerformTrackChain: ChainSync = (trackIndex) => {
+  chainSync?.(trackIndex);
+};
+
+/** Put `device` in a track's chain and start it: the device joins the track's
+ *  own list (what a save writes), the column's live chain is re-wired, and the
+ *  views that list devices are told. Returns the device's chain index. */
+export function putPerformDevice(trackIndex: number, track: DawTrack, device: DawDevice): number {
+  const deviceIndex = addPerformDevice(track, device);
+  syncPerformTrackChain(trackIndex);
+  usePerformRailStore.getState().bumpDevices();
+  return deviceIndex;
+}

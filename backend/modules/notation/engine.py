@@ -59,7 +59,11 @@ from typing import Any, Mapping, NamedTuple, Optional, Sequence
 from backend.modules.library.db import LibraryDB, normalize_artifact_path
 
 from . import pdf_render
+from .expression import apply_to_export as apply_expression
+from .expression import expression_enabled
+from .grid import quantize_score
 from .midi_read import is_midi, read_score
+from .sheet_pitch import legacy_sounding_pitch, stamp_written_pitch
 from .tempo_marks import engrave_tempo_marks, restore_sounding_tempi
 from backend.lib.atomic import atomic_replace
 from backend.lib.launch_token import child_env
@@ -281,7 +285,10 @@ def _write_musicxml(score: Any, path: Path, *, what: str) -> Path:
     Strips every source-derived string that becomes XML text (part /
     instrument names via :func:`_strip_score_part_names`, lyric text via
     :func:`_strip_score_lyrics`, metadata text via
-    :func:`_strip_score_metadata`), then writes to a uuid-suffixed temp file
+    :func:`_strip_score_metadata`), stamps the sheet as holding written pitch
+    (:func:`.sheet_pitch.stamp_written_pitch`, which tells this sheet apart
+    from one an older build wrote at sounding pitch), then writes to a
+    uuid-suffixed temp file
     beside the real destination (never into ``path`` itself) and
     parse-validates that temp file. Only once validation passes is the temp
     file atomically replaced onto ``path`` (or ``path`` with ``.musicxml``
@@ -295,6 +302,7 @@ def _write_musicxml(score: Any, path: Path, *, what: str) -> Path:
     _strip_score_part_names(score)
     _strip_score_lyrics(score)
     _strip_score_metadata(score)
+    stamp_written_pitch(score)
     final_path = path if path.suffix else path.with_suffix(".musicxml")
     final_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = final_path.with_name(
@@ -514,7 +522,12 @@ _ENGRAVE_ENGINES = ("osmd", "musescore")
 # Formats that can be scoped to a subset of parts through options["parts"]
 # (stage_parts filters the sheet, then the ordinary converter runs on it).
 # beatsaber has its own part filter inside the level writer.
-_PART_SCOPED_FORMATS = frozenset({"musicxml", "abc", "pdf", "svg", "notechart"})
+_PART_SCOPED_FORMATS = frozenset(
+    {"musicxml", "abc", "pdf", "svg", "notechart", "audio"}
+)
+# The score rendered to a WAV by MuseScore 4 with Muse Sounds, added to the
+# Library as a new entry (musescore_render).
+_AUDIO_FORMATS = frozenset({"audio"})
 # The Unity flying-notation chart (timecode + notes), written by exporters/notechart.
 _NOTECHART_FORMATS = frozenset({"notechart"})
 # Map an output format to the artifact ``kind`` stored in the DB.
@@ -690,11 +703,12 @@ def capabilities() -> dict[str, Any]:
     musescore = musescore_binary()
     osmd = pdf_render.available()
     # What ``POST /{entry_id}/export`` (``_EXT_FOR_FORMAT``) actually accepts,
-    # plus pdf/svg below when an engraver is present. "midi", "json" and
-    # "alphatex" are artifact *kinds* this module already produces (a
-    # registered MIDI, a note chart's raw dict, a tab arrangement) but none of
-    # them is an /export target -- advertising them here promised a
-    # conversion the route then rejected with 422. "chordtrack" is likewise
+    # plus pdf/svg below when an engraver is present. "json" and "alphatex"
+    # are artifact *kinds* this module already produces (a note chart's raw
+    # dict, a tab arrangement) but neither is an /export target --
+    # advertising them here promised a conversion the route then rejected
+    # with 422. "midi" is both: an artifact kind, and the sounding-pitch MIDI
+    # target the route writes itself. "chordtrack" is likewise
     # not an /export target: chord tracks are built through their own
     # POST /{entry_id}/chords route (see ``caps["chords"]`` below).
     formats = [
@@ -702,6 +716,9 @@ def capabilities() -> dict[str, Any]:
         "abc",
         "notechart",
         "beatsaber",
+        # The score as MIDI at sounding pitch, one track per part: written by
+        # the router itself (router._export_sounding_midi), not convert_score.
+        "midi",
     ]
     # PDF and SVG each come from EITHER engraver: the headless OSMD renderer
     # first (the SCORE tab's own engraver, so the sheet matches the screen),
@@ -715,8 +732,15 @@ def capabilities() -> dict[str, Any]:
     ]
     if engravers:
         formats += ["pdf", "svg"]
+    # "audio" needs MuseScore 4 with Muse Sounds (GET /musescore says why not).
+    from .musescore_render import musescore_status
+
+    musescore_render = musescore_status()
+    if not musescore_render["reason"]:
+        formats.append("audio")
     return {
         "ok": True,
+        "musescore_render": musescore_render,
         "music21": importlib.util.find_spec("music21") is not None,
         "musescore": musescore is not None,
         "musescore_path": musescore,
@@ -741,6 +765,9 @@ def capabilities() -> dict[str, Any]:
         # POST /{entry_id}/chords route rather than /export, so they get
         # their own capability flag instead of a "formats" entry.
         "chords": True,
+        # POST /{entry_id}/perform renders a sheet as a played MIDI with
+        # partitura (:mod:`.perform`).
+        "perform": importlib.util.find_spec("partitura") is not None,
         # song.ogg for a Beat Saber level needs ffmpeg; the UI shows the pack
         # card's audio status from this.
         "ffmpeg": find_ffmpeg() is not None,
@@ -822,6 +849,10 @@ _KIND_FOR_SUFFIX = {
     ".midi": "midi",
     ".musicxml": "musicxml",
     ".xml": "musicxml",
+    # Compressed MusicXML (a zip holding the sheet) and Humdrum kern: the
+    # originals a user imports (POST /api/notation/import) are kept as-is.
+    ".mxl": "mxl",
+    ".krn": "kern",
     ".alphatex": "alphatex",
     ".abc": "abc",
     ".pdf": "pdf",
@@ -1115,7 +1146,12 @@ def _is_musicxml(path: Path) -> bool:
 
 
 def _stage_musicxml(
-    source_path: Path, scratch: Path, title: str, *, artist: str = ""
+    source_path: Path,
+    scratch: Path,
+    title: str,
+    *,
+    artist: str = "",
+    expression: bool = True,
 ) -> Path:
     """Write ``source_path`` (any music21-readable source, normally MIDI) as a
     MusicXML file at ``scratch``, titled + credited, and return ``scratch``.
@@ -1123,6 +1159,8 @@ def _stage_musicxml(
     ``artist`` is the composer credit to stamp; callers resolve it once via
     :func:`_chart_artist` (falls back to the global :func:`artist_name` when
     empty) so every staged copy of the same entry carries the same credit.
+    ``expression`` prints the MIDI's dynamics, hairpins, articulation and
+    slurs on the sheet (:mod:`.expression`).
 
     The engravers read MusicXML only. The file is written beside the caller's
     output and the caller removes it afterwards; it is never registered as an
@@ -1133,7 +1171,7 @@ def _stage_musicxml(
     clean = clean_title(title)
     if clean:
         try:
-            from music21.metadata import Metadata  # type: ignore[import]
+            from music21.metadata import Metadata
 
             if staged_score.metadata is None:
                 staged_score.insert(0, Metadata())
@@ -1141,6 +1179,8 @@ def _stage_musicxml(
             staged_score.metadata.composer = artist or artist_name()
         except Exception as exc:  # noqa: BLE001 - titling is best-effort
             log.debug("notation: staging title skipped: %s", exc)
+    if expression:
+        apply_expression(staged_score, source_path)
     engrave_tempo_marks(staged_score)
     return _write_musicxml(
         staged_score, scratch, what=f"staging {source_path.name} as musicxml"
@@ -1514,6 +1554,10 @@ def convert_score(
     The other ``options`` (per-format export options), ``audio_path``,
     ``audio_duration_sec`` and ``analysis_bpm`` are consumed by the chart-based
     targets (``notechart``, ``beatsaber``); the other formats ignore them.
+
+    ``audio`` renders the score to a WAV with MuseScore 4 and Muse Sounds and
+    adds it to the Library as a new entry (:mod:`.musescore_render`); the
+    result carries ``library_entry_id`` and no notation artifact.
     """
     fmt = fmt.lower().strip()
     if not source_path.is_file():
@@ -1598,7 +1642,7 @@ def convert_score(
 
 def _music21_version() -> str:
     try:
-        import music21  # type: ignore[import]
+        import music21
 
         return str(getattr(music21, "__version__", "unknown"))
     except ImportError:
@@ -1657,6 +1701,7 @@ def _convert_one(
             artifact_id=artifact_id,
             title=title,
             artist=artist,
+            options=options,
         )
     if fmt in _MUSESCORE_FORMATS:
         return _engrave(
@@ -1687,6 +1732,20 @@ def _convert_one(
             extra_metadata=extra_metadata,
             artist=artist,
             entry=entry,
+        )
+    if fmt in _AUDIO_FORMATS:
+        from .musescore_render import render_audio
+
+        return render_audio(
+            db,
+            entry_id=entry_id,
+            source_path=source_path,
+            output_path=output_path,
+            source_ref=source_ref,
+            title=title,
+            artist=artist,
+            register_source=register_source,
+            extra_metadata=extra_metadata,
         )
     if fmt in _BEATSABER_FORMATS:
         return _convert_to_beatsaber(
@@ -1809,7 +1868,11 @@ def _engrave(
             scratch = output_path.with_name(f"{output_path.stem}__staged_src.musicxml")
             try:
                 scratch = source = _stage_musicxml(
-                    source_path, scratch, title, artist=credited_artist
+                    source_path,
+                    scratch,
+                    title,
+                    artist=credited_artist,
+                    expression=expression_enabled(options),
                 )
             except Exception as exc:  # noqa: BLE001
                 log.warning(
@@ -2207,8 +2270,12 @@ def _convert_to_abc(
         from .exporters.abc_writer import score_to_abc
 
         score = read_score(source_path)
+        # ABC states no transposition, so a player plays every note as written.
+        # A MusicXML part for a transposing instrument holds written pitch;
+        # move it, and its key, to the pitch it sounds.
+        score.toSoundingPitch(inPlace=True)
         try:
-            score = score.quantize((4, 3), inPlace=False, recurse=True)
+            score = quantize_score(score)
         except Exception as exc:  # noqa: BLE001 - quantize is best-effort
             log.debug("notation: abc quantize skipped for %s: %s", source_path, exc)
         if is_midi(source_path):
@@ -2250,9 +2317,10 @@ def _convert_with_music21(
     artifact_id: Optional[str],
     title: str = "",
     artist: str = "",
+    options: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     try:
-        import music21  # type: ignore[import]
+        import music21
     except ImportError:
         return {
             "ok": False,
@@ -2281,7 +2349,7 @@ def _convert_with_music21(
             restore_sounding_tempi(score, source_path)
             # Quantize raw transcriptions to clean, notatable rhythms. Best-effort.
             try:
-                score = score.quantize((4, 3), inPlace=False, recurse=True)
+                score = quantize_score(score)
             except Exception as exc:  # noqa: BLE001 - quantize is best-effort
                 log.debug(
                     "notation: music21 quantize skipped for %s: %s", source_path, exc
@@ -2296,7 +2364,7 @@ def _convert_with_music21(
         clean = clean_title(title)
         composer = artist or artist_name()
         try:
-            from music21.metadata import Metadata  # type: ignore[import]
+            from music21.metadata import Metadata
 
             md = score.metadata
             if md is None:
@@ -2313,6 +2381,8 @@ def _convert_with_music21(
             md.composer = composer
         except Exception as exc:  # noqa: BLE001 - titling is best-effort
             log.debug("notation: could not set title on %s: %s", output_path, exc)
+        if not percussion and expression_enabled(options):
+            apply_expression(score, source_path)
         engrave_tempo_marks(score)
         final_path = _write_musicxml(
             score, output_path, what=f"{fmt} export of {source_path.name}"
@@ -2369,7 +2439,9 @@ def _convert_with_musescore(
     if command is None:
         return {"ok": False, "engine": "musescore", "error": _MUSESCORE_NOT_FOUND}
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    creationflags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    )
     try:
         proc = subprocess.run(
             [*command, "-o", str(output_path), str(source_path)],
@@ -2483,6 +2555,97 @@ def midi_to_musicxml(
     )
 
 
+def _artifact_meta(artifact: Mapping[str, Any]) -> dict[str, Any]:
+    try:
+        meta = json.loads(str(artifact.get("metadata_json") or "{}"))
+    except ValueError:
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def legacy_sheet_midi(db: LibraryDB, artifact: Mapping[str, Any]) -> Optional[Path]:
+    """The MIDI a library sheet was engraved from, when the sheet is one an
+    older build wrote at sounding pitch (:func:`.sheet_pitch.legacy_sounding_pitch`)
+    and that MIDI is still on disk; else None.
+
+    Looked for where the writers recorded it: the artifact's
+    ``metadata.source`` (the file the converter read), then its ``source_ref``
+    as a ``midi`` notation artifact, then as a row of the legacy ``midis``
+    table (the ``/from-midi`` route's id).
+    """
+    if artifact.get("kind") != "musicxml":
+        return None
+    sheet = Path(str(artifact.get("path") or ""))
+    if not sheet.is_file() or not legacy_sounding_pitch(sheet):
+        return None
+    candidates: list[Path] = []
+    source = _artifact_meta(artifact).get("source")
+    if isinstance(source, str) and source:
+        candidates.append(Path(source))
+    ref = str(artifact.get("source_ref") or "")
+    if ref:
+        midi_art = db.get_notation_artifact(ref)
+        if midi_art and midi_art.get("kind") == "midi":
+            candidates.append(Path(str(midi_art.get("path") or "")))
+        midi_row = db.get_midi(ref)
+        if midi_row:
+            candidates.append(Path(str(midi_row.get("midi_path") or "")))
+    for path in candidates:
+        if str(path) and path.is_file() and is_midi(path):
+            return path
+    return None
+
+
+def rewrite_sheet_from_midi(
+    db: LibraryDB, artifact: Mapping[str, Any], *, title: str = ""
+) -> dict[str, Any]:
+    """Engrave a sheet an older build wrote at sounding pitch again from the
+    MIDI it came from, at written pitch, over the same file and artifact id.
+
+    Such a sheet put a clarinet, horn, trumpet, saxophone, English horn,
+    piccolo, contrabass or banjo part at the pitch it sounds under a
+    ``<transpose>`` that says it is written pitch. The rewrite goes through
+    :func:`convert_score`, which moves a MIDI's transposing parts to written
+    pitch and stamps the sheet; a part-scoped sheet keeps its parts. The old
+    file stays as it is until the new one is written and validated
+    (:func:`_write_musicxml` replaces it atomically), so a failed rewrite
+    leaves it untouched. Returns ``convert_score``'s result, or ``ok=False``
+    with ``reason`` ``not-legacy`` / ``no-midi``.
+    """
+    sheet = Path(str(artifact.get("path") or ""))
+    if artifact.get("kind") != "musicxml" or not sheet.is_file():
+        return {"ok": False, "reason": "not-a-sheet", "error": f"no sheet at {sheet}"}
+    if not legacy_sounding_pitch(sheet):
+        return {
+            "ok": False,
+            "reason": "not-legacy",
+            "error": "this sheet already holds written pitch",
+        }
+    midi = legacy_sheet_midi(db, artifact)
+    if midi is None:
+        return {
+            "ok": False,
+            "reason": "no-midi",
+            "error": "the MIDI this sheet was made from is not in the library",
+        }
+    parts = [
+        p["index"]
+        for p in _artifact_meta(artifact).get("parts") or []
+        if isinstance(p, dict) and isinstance(p.get("index"), int)
+    ]
+    return convert_score(
+        db,
+        entry_id=str(artifact.get("entry_id") or ""),
+        source_path=midi,
+        fmt="musicxml",
+        output_path=sheet,
+        source_ref=str(artifact.get("source_ref") or "") or None,
+        artifact_id=str(artifact.get("id") or "") or None,
+        title=title,
+        options={"parts": parts} if parts else None,
+    )
+
+
 def midi_to_tabs(
     db: LibraryDB,
     *,
@@ -2568,20 +2731,29 @@ def midi_to_arrangement(
     artifact_id: Optional[str] = None,
     title: str = "",
     reference_bpm: Optional[float] = None,
+    instruments: Optional[list[Optional[str]]] = None,
 ) -> dict[str, Any]:
     """Arrange one or more source MIDIs into a MusicXML score of ``style`` and
     register it as a ``musicxml`` notation artifact.
 
     ``reference_bpm`` is the song's analysed tempo; a band score lays every
-    staff out at it (see :func:`.arrangers.score_arrange.arrange`)."""
+    staff out at it. ``instruments`` gives a band score's staves their
+    registry instruments, one per source (see
+    :func:`.arrangers.score_arrange.arrange`)."""
     from .arrangers.score_arrange import arrange
 
-    result = arrange(sources, style=style, title=title, reference_bpm=reference_bpm)
+    result = arrange(
+        sources,
+        style=style,
+        title=title,
+        reference_bpm=reference_bpm,
+        instruments=instruments,
+    )
     if not result.get("ok"):
         return result
 
     try:
-        import music21  # type: ignore[import]
+        import music21
     except ImportError:
         return {"ok": False, "error": "music21 is not installed."}
 
@@ -2593,7 +2765,7 @@ def midi_to_arrangement(
     clean = clean_title(title)
     composer = _chart_artist(entry)
     try:
-        from music21.metadata import Metadata  # type: ignore[import]
+        from music21.metadata import Metadata
 
         sc = result["score"]
         md = sc.metadata

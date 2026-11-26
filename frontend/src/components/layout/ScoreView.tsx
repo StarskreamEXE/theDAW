@@ -2,6 +2,7 @@ import React, { useCallback, useContext, useEffect, useId, useLayoutEffect, useM
 import { createPortal } from 'react-dom';
 import { ChevronDown, ChevronLeft, ChevronRight, Download, Expand, Loader2, Minus, Plus, RefreshCw, Shrink, Waves } from 'lucide-react';
 import { useLibraryStore, type LibraryEntry } from '../../state/libraryStore';
+import { isAudioEntry } from '../../state/libraryEntry';
 import { usePlayerStore } from '../../state/playerStore';
 import { logError, logInfo } from '../../state/logStore';
 import { useFeatureToggleStore } from '../../state/featureToggleStore';
@@ -19,10 +20,14 @@ import {
 import { readSoundingTempi } from './soundingTempo';
 import {
   exportArtifact,
+  performScore,
+  getMuseScoreStatus,
   getNotationCapabilities,
   listNotationArtifacts,
+  renderScoreAudio,
   fetchArtifactText,
   invalidateArtifactText,
+  type MuseScoreRenderStatus,
   type NotationArtifact,
   type NotationCapabilities,
 } from '../../lib/notationClient';
@@ -50,6 +55,7 @@ import {
 import { fitZoomToPage, type FitReport } from './score/scoreFit';
 import { NotationMaker } from './score/NotationMaker';
 import { stemOf } from './score/notationMakerModel';
+import { announceImportedScore, ScoreImport } from './score/ScoreImport';
 
 // The zoom a score fitted to per (artifact, page width): a re-open renders
 // once at that zoom instead of measuring-and-fitting again. Bounded.
@@ -115,6 +121,7 @@ import {
 } from '../../state/playAlongStore';
 import { ModeSwitch } from './score/playAlong/ModeSwitch';
 import { ExportMenu } from './score/ExportMenu';
+import { LegacySheetNotice } from './score/LegacySheetNotice';
 import { PlayAlongTransportCompact } from './score/playAlong/PlayAlongTransport';
 import { usePlayAlong } from './score/playAlong/usePlayAlongClock';
 import { SurfacePlayKey } from '../ui/SurfacePlayKey';
@@ -149,16 +156,27 @@ const KINDS_WITHOUT_ENTRY = ['musicxml', 'alphatex', 'notechart', 'chordtrack'];
 const NO_FRAME = (): void => {};
 
 const LazyFallback: React.FC = () => (
-  <div className="h-full grid place-items-center text-[10px] font-mono text-zinc-500">Loading…</div>
+  <div className="h-full grid place-items-center text-xs font-bold text-zinc-400">Loading…</div>
 );
 
 export const ScoreView: React.FC = () => {
   const selectedEntryId = useLibraryStore((s) => s.selectedEntryId);
   const entries = useLibraryStore((s) => s.entries);
-  const entry = useMemo(
-    () => entries.find((candidate) => candidate.id === selectedEntryId) ?? null,
-    [entries, selectedEntryId],
+  // An entry off every loaded page (an imported composition is never on the
+  // audio pages) is fetched by id; lookupVersion bumps when it lands.
+  const lookupVersion = useLibraryStore((s) => s.lookupVersion);
+  const libraryEntry = useMemo<LibraryEntry | null>(
+    () => {
+      if (!selectedEntryId) return null;
+      return entries.find((candidate) => candidate.id === selectedEntryId)
+        ?? useLibraryStore.getState().getById(selectedEntryId)
+        ?? null;
+    },
+    [entries, selectedEntryId, lookupVersion],
   );
+  // The track the play-along follows: only an audio entry has a recording. A
+  // composition (kind 'score') is read unplayed, like a sheet with no track.
+  const entry = libraryEntry && isAudioEntry(libraryEntry) ? libraryEntry : null;
   const [artifacts, setArtifacts] = useState<NotationArtifact[]>([]);
   // Focus mode: pop the whole Score panel to a fullscreen overlay and hide the
   // artifact sidebar, so the follow-along (strip/highway/chords) is large and
@@ -234,7 +252,12 @@ export const ScoreView: React.FC = () => {
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [caps, setCaps] = useState<NotationCapabilities | null>(null);
+  // RENDER WITH MUSESCORE's status (GET /musescore); null until read.
+  const [musescoreStatus, setMusescoreStatus] = useState<MuseScoreRenderStatus | null>(null);
   const [exporting, setExporting] = useState<string | null>(null);
+  // Bumped when a sheet is rewritten in place (same artifact id, new bytes),
+  // so the preview, keyed by it, reads the file again.
+  const [previewRevision, setPreviewRevision] = useState(0);
   // METER MAP popover: the same RhythmBlock the library menu (save-meter-map)
   // and DETAILS embed, reached here so a track opened straight into SCORE (or
   // the SING split) does not need a trip back to DETAILS just to read it.
@@ -369,8 +392,32 @@ export const ScoreView: React.FC = () => {
     void getNotationCapabilities()
       .then((next) => { if (!cancelled) setCaps(next); })
       .catch(() => { if (!cancelled) setCaps(null); });
+    void getMuseScoreStatus()
+      .then((next) => { if (!cancelled) setMusescoreStatus(next); })
+      .catch(() => {
+        if (!cancelled) setMusescoreStatus({ found: false, path: null, muse_sounds: false, reason: 'MuseScore status unreadable' });
+      });
     return () => { cancelled = true; };
   }, []);
+
+  /** RENDER WITH MUSESCORE: MuseScore 4 plays the sheet (or one part) with
+   *  Muse Sounds into a WAV the backend adds to the Library as a new entry. */
+  const renderWithMuseScore = async (partIndex: number | null) => {
+    if (!selectedEntryId || !selectedArtifact) return;
+    setExporting('audio');
+    const partName = partIndex === null ? null : (selectedParts?.[partIndex]?.name || `part ${partIndex + 1}`);
+    logInfo('score', `Rendering ${partName ?? 'the score'} with MuseScore and Muse Sounds…`);
+    try {
+      const options = partIndex === null ? undefined : { parts: [partIndex] };
+      const made = await renderScoreAudio(selectedEntryId, selectedArtifact.id, options);
+      logInfo('score', `MuseScore render added to the Library: ${made.title}`);
+      await useLibraryStore.getState().refresh();
+    } catch (e) {
+      logError('score', `MuseScore render failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setExporting(null);
+    }
+  };
 
   // Any part, any format: options.parts scopes every export-route format to
   // one part (the backend filters the sheet with stage_parts, then converts);
@@ -379,16 +426,26 @@ export const ScoreView: React.FC = () => {
   const exportSelectedAs = async (format: string, partIndex: number | null = null) => {
     if (!selectedEntryId || !selectedArtifact) return;
     if (selectedArtifact.kind !== 'musicxml' && selectedArtifact.kind !== 'midi') return;
+    if (format === 'audio') {
+      await renderWithMuseScore(partIndex);
+      return;
+    }
     setExporting(format);
     try {
       const options = partIndex === null ? undefined : { parts: [partIndex] };
-      const artifact = await exportArtifact(selectedEntryId, selectedArtifact.id, format, options);
+      // PERFORM has its own route; its MIDI lands in the artifact list like
+      // any export's result and is opened the same way below.
+      const artifact = format === 'perform'
+        ? await performScore(selectedEntryId, selectedArtifact.id, analysisBpm ?? undefined)
+        : await exportArtifact(selectedEntryId, selectedArtifact.id, format, options);
       const partName = partIndex === null ? null : (selectedParts?.[partIndex]?.name || `part ${partIndex + 1}`);
       logInfo(
         'score',
-        partName
-          ? `Exported ${format.toUpperCase()} of ${partName} from ${selectedArtifact.id}`
-          : `Exported ${format.toUpperCase()} from ${selectedArtifact.id}`,
+        format === 'perform'
+          ? `Performed ${selectedArtifact.id} as MIDI${artifact?.path ? ` (${artifact.path})` : ''}`
+          : partName
+            ? `Exported ${format.toUpperCase()} of ${partName} from ${selectedArtifact.id}`
+            : `Exported ${format.toUpperCase()} from ${selectedArtifact.id}`,
       );
       await loadArtifacts();
       if (artifact?.id) setSelectedArtifactId(artifact.id);
@@ -400,6 +457,14 @@ export const ScoreView: React.FC = () => {
   };
 
   // ---- Play-along integration ---------------------------------------------
+
+  /** "Rewrite from MIDI" wrote the selected sheet again over the same file:
+   *  list it (dropping its cached text) and read it again. */
+  const onSheetRewritten = async (artifact: NotationArtifact | null) => {
+    await loadArtifacts();
+    if (artifact?.id) setSelectedArtifactId(artifact.id);
+    setPreviewRevision((r) => r + 1);
+  };
 
   /** The maker made something: list it, open it, and open a chord track in
    *  the CHORDS view. */
@@ -535,6 +600,7 @@ export const ScoreView: React.FC = () => {
       }
       const next = await getNotationCapabilities();
       setCaps(next);
+      if (next.musescore_render) setMusescoreStatus(next.musescore_render);
       logInfo(
         'score',
         next.musescore
@@ -564,7 +630,7 @@ export const ScoreView: React.FC = () => {
   const renderPreview = (): React.ReactNode => {
     if (!selectedArtifact) {
       return (
-        <div className="h-full grid place-items-center text-[10px] font-mono text-zinc-600">
+        <div className="h-full grid place-items-center text-xs font-bold text-zinc-400">
           Select a score artifact to preview.
         </div>
       );
@@ -620,7 +686,7 @@ export const ScoreView: React.FC = () => {
       default:
         if (effectiveMode === 'chords' && entry) return chords();
         return (
-          <div className="h-full grid place-items-center text-[10px] font-mono text-zinc-500">
+          <div className="h-full grid place-items-center text-xs font-bold text-zinc-400">
             {selectedArtifact.kind.toUpperCase()} artifact selected. Download or send it to MIDI/Score tools.
           </div>
         );
@@ -649,8 +715,8 @@ export const ScoreView: React.FC = () => {
             <>
               <div className="h-10 shrink-0 border-b border-white/10 flex items-center gap-2 px-3">
                 <span className="font-display text-xs font-bold uppercase text-zinc-300">Notation</span>
-                <span className="min-w-0 flex-1 truncate text-xs font-bold text-zinc-500" title={entry?.title}>
-                  {entry?.title ?? 'Select a library track'}
+                <span className="min-w-0 flex-1 truncate text-xs font-bold text-zinc-500" title={libraryEntry?.title}>
+                  {libraryEntry?.title ?? 'Select a library track'}
                 </span>
                 <button
                   type="button"
@@ -665,6 +731,11 @@ export const ScoreView: React.FC = () => {
                 {/* At the rail's inner edge, beside the score. */}
                 <span className="-mr-1 flex">{foldKey}</span>
               </div>
+
+              {/* A score of its own, not made from a track: a file, or a
+                  piece of the music21 corpus. Selecting the new composition
+                  lists and opens its sheet here. */}
+              <ScoreImport caps={caps} onImported={announceImportedScore} />
 
               <NotationMaker
                 entryId={selectedEntryId}
@@ -697,6 +768,10 @@ export const ScoreView: React.FC = () => {
                         {artifact.kind}
                         {artifact.engine ? ` · ${artifact.engine}` : ''}
                       </div>
+                      {/* A sheet an older build wrote at sounding pitch; the bar over its preview rewrites it. */}
+                      {artifact.legacy_sounding_pitch && (
+                        <div className="truncate text-amber-300">Older sheet: sounding pitch</div>
+                      )}
                     </button>
                   );
                 })}
@@ -730,7 +805,7 @@ export const ScoreView: React.FC = () => {
                 title={transportLabel}
               />
               <span
-                className={`shrink-0 whitespace-nowrap text-[9px] font-mono text-amber-300/90 ${playAlong.otherTrackLoaded ? '' : 'invisible'}`}
+                className={`shrink-0 whitespace-nowrap font-display text-xs font-bold text-amber-300 ${playAlong.otherTrackLoaded ? '' : 'invisible'}`}
                 aria-hidden={playAlong.otherTrackLoaded ? undefined : true}
                 title={playAlong.otherTrackLoaded
                   ? 'The player is holding a different track, so the score is parked. Press play here to load this track.'
@@ -740,7 +815,7 @@ export const ScoreView: React.FC = () => {
               </span>
             </>
           )}
-          <span className="text-[9px] font-mono text-zinc-500 truncate flex-1">
+          <span className="text-xs font-bold text-zinc-400 truncate flex-1">
             {selectedArtifact
               ? `${describeArtifact(selectedArtifact)} · ${selectedArtifact.kind} · ${selectedArtifact.id}`
               : 'No artifact selected'}
@@ -763,7 +838,7 @@ export const ScoreView: React.FC = () => {
           <select
             id="score-instrument"
             name="score-instrument"
-            className="form-select text-[8px] px-1 py-0.5 shrink-0"
+            className="form-select text-xs font-bold px-1 py-0.5 shrink-0"
             value={instrument}
             disabled={!selectedArtifact}
             onChange={(e) => onPlayAlongInstrument(e.target.value)}
@@ -809,6 +884,7 @@ export const ScoreView: React.FC = () => {
           <ExportMenu
             artifact={selectedArtifact}
             caps={caps}
+            musescore={musescoreStatus}
             parts={selectedParts}
             partsLoading={partsLoading}
             exporting={exporting}
@@ -836,7 +912,10 @@ export const ScoreView: React.FC = () => {
             )}
           </ExportMenu>
         </div>
-        <div className="relative flex-1 min-h-0 bg-[#0b0810]">
+        {selectedEntryId && selectedArtifact && (
+          <LegacySheetNotice key={selectedArtifact.id} entryId={selectedEntryId} artifact={selectedArtifact} onRewritten={onSheetRewritten} />
+        )}
+        <div key={previewRevision} className="relative flex-1 min-h-0 bg-[#0b0810]">
           {renderPreview()}
         </div>
       </div>
@@ -1561,10 +1640,10 @@ const MusicXmlPreview: React.FC<{ artifact: NotationArtifact; entry: LibraryEntr
   return (
     <div className="relative h-full flex flex-col bg-[#23222a]">
       <div ref={scrollRef} className="flex-1 min-h-0 overflow-auto p-4">
-        {status && <div className="p-4 text-xs font-mono text-zinc-300">{status}</div>}
+        {status && <div className="p-4 text-xs font-bold text-zinc-300">{status}</div>}
         {heavy && (
           <div className="p-4 grid place-items-center">
-            <div className="max-w-md rounded border border-amber-400/30 bg-amber-400/5 p-4 text-[11px] font-mono text-zinc-300">
+            <div className="max-w-md rounded border border-amber-400/30 bg-amber-400/5 p-4 text-xs font-bold text-zinc-300">
               <p className="mb-2 font-black uppercase tracking-[0.18em] text-amber-300">Large score</p>
               <p className="mb-3 leading-relaxed">
                 {`${heavy.measures} measures across ${heavy.parts} ${heavy.parts === 1 ? 'part' : 'parts'} `}
@@ -1616,7 +1695,7 @@ const MusicXmlPreview: React.FC<{ artifact: NotationArtifact; entry: LibraryEntr
           falls back to flex-start the moment the content stops fitting, so
           the row only ever overflows to the right. Identical to
           justify-center while it fits. */}
-      <div className="shrink-0 h-8 border-t border-white/10 bg-[#0a080f] flex items-center justify-center-safe gap-1.5 px-2 text-[10px] font-mono text-zinc-300">
+      <div className="shrink-0 h-8 border-t border-white/10 bg-[#0a080f] flex items-center justify-center-safe gap-1.5 px-2 text-xs font-bold text-zinc-300">
         <input
           id="score-follow"
           name="score-follow"
@@ -1835,7 +1914,7 @@ const TabPreview: React.FC<{ artifact: NotationArtifact; entry: LibraryEntry | n
   return (
     <div className="relative h-full">
       <div ref={scrollRef} className="h-full overflow-auto bg-white text-black">
-        {status && <div className="p-4 text-xs font-mono text-zinc-600">{status}</div>}
+        {status && <div className="p-4 text-xs font-bold text-zinc-600">{status}</div>}
         <div ref={containerRef} className="min-h-full" />
       </div>
       {/* Follow toggle — mirrors the sheet's checkbox. */}
@@ -1848,11 +1927,11 @@ const TabPreview: React.FC<{ artifact: NotationArtifact; entry: LibraryEntry | n
           onChange={(e) => setFollow(e.target.checked)}
           className="h-3 w-3 accent-emerald-500"
         />
-        <label htmlFor="tab-follow" className="text-[9px] font-mono uppercase tracking-wider text-zinc-700">
+        <label htmlFor="tab-follow" className="font-display text-xs font-bold uppercase tracking-wider text-zinc-700">
           Follow
         </label>
         {follow && entryId && !isSameTrack && (
-          <span className="text-[8px] font-mono uppercase tracking-wider text-amber-600">other track</span>
+          <span className="font-display text-xs font-bold uppercase tracking-wider text-amber-700">other track</span>
         )}
       </div>
       <ZoomControls

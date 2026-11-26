@@ -10,9 +10,11 @@ import {
 } from 'lucide-react';
 import { CoverArt } from '../catalog/CoverArt';
 import { importUrlToLibrary } from '../lib/onlineImport';
-import { importFolder } from '../lib/mediaLibrary';
+import { importFolderToLibrary } from '../lib/folderImport';
+import { formatDuration, formatSize } from '../lib/libraryFormat';
 import { startQueue } from '../state/playlistQueue';
-import { DESKTOP_DROP_ORIGIN, LIBRARY_IDS_MIME, MIDI_ID_MIME, STEM_ID_MIME, dropHasLibraryOrFiles, entriesFromDrop } from '../lib/libraryDrop';
+import { DESKTOP_DROP_ORIGIN, LIBRARY_IDS_MIME, MIDI_ID_MIME, STEM_ID_MIME, STEM_SONG_MIME, dropHasLibraryOrFiles, entriesFromDrop } from '../lib/libraryDrop';
+import { linkSongTime } from '../lib/songTimeLink';
 import { midiRowPart, type LibraryMidiRow } from '../lib/libraryIndex';
 import { ContextMenu, useContextMenu, type ContextMenuItem } from '../components/ui/ContextMenu';
 import { useConvertMenu } from '../convert/ConvertMenu';
@@ -25,9 +27,14 @@ import { ProviderBadge } from '../components/library/ProviderBadge';
 import { MicRecorder } from '../components/audio/MicRecorder';
 import { Section } from '../components/ui/Section';
 import { useLibraryStore, LibraryIdCapError, type LibraryEntry } from '../state/libraryStore';
+import { LibraryStatsStrip } from '../components/library/LibraryStatsStrip';
+import { LibraryIndexProgress } from '../components/library/LibraryIndexProgress';
+import { useLibraryIndexStatus } from '../state/libraryIndexStatusStore';
+import { libraryOpeningText } from '../lib/libraryIndexStatus';
 import {
   describeBulkConflict,
   LibraryBulkConflictError,
+  LibrarySearchIndexBuildingError,
   fetchLibraryMatchCount,
   plainLibraryQuery,
 } from '../lib/backendLocalProvider';
@@ -41,6 +48,7 @@ import { useFeatureToggleStore } from '../state/featureToggleStore';
 import { logError, logInfo, logWarn } from '../state/logStore';
 import { addBlobsToChimera } from '../lib/chimeraClient';
 import { saveFile, extOfName } from '../lib/saveFile';
+import { saveWholeLineage } from '../lib/lineageFamily';
 import { basenameOf } from '../lib/placesClient';
 import { KnownFilesMenu } from '../components/ui/KnownFilesMenu';
 import {
@@ -62,15 +70,9 @@ import {
   sendMidiIdToTarget,
   stemRowToSendable,
 } from '../lib/sendToTargets';
+import { stemMidiRows, stemMidisToEdit, stemMidisToRoll } from '../lib/stemMidiSet';
+import { getGlobalVoice } from '../lib/soundfontEngine';
 
-
-const formatDuration = (sec: number): string => {
-  if (!Number.isFinite(sec) || sec <= 0) return '--:--';
-  const total = Math.round(sec);
-  const m = Math.floor(total / 60);
-  const s = total % 60;
-  return `${m}:${s.toString().padStart(2, '0')}`;
-};
 
 const formatDate = (iso: string): string => {
   try {
@@ -78,12 +80,6 @@ const formatDate = (iso: string): string => {
   } catch {
     return iso;
   }
-};
-
-const formatSize = (bytes: number): string => {
-  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${bytes} B`;
 };
 
 // Every save in this view goes through saveFile: Save As opens in the folder
@@ -846,6 +842,33 @@ export const LibraryView: React.FC<{ onSwitchTab?: (tab: string) => void; onExpa
     useLibraryCounts.getState().invalidate();
   }, []);
 
+  // A score made or imported anywhere else (SCORE's IMPORT SCORE FILE and
+  // BROWSE CORPUS, a MAKE) invalidates the library counts; when the score
+  // count moves and this list has been loaded, fetch it again so the new
+  // score is listed without a manual refresh. Fetched directly rather than
+  // through refreshScores, which would invalidate the counts once more.
+  const scoreCount = libraryCounts?.score ?? null;
+  const scoresLoaded = allScores !== null;
+  const seenScoreCountRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (scoreCount === null) return;
+    const seen = seenScoreCountRef.current;
+    seenScoreCountRef.current = scoreCount;
+    if (seen === null || seen === scoreCount || !scoresLoaded) return;
+    let cancelled = false;
+    void fetch('/api/library/_all/scores')
+      .then((r) => r.json())
+      .then((j) => {
+        if (!cancelled) setAllScores(j.scores || []);
+      })
+      .catch((e: unknown) => {
+        logError('library', `Failed to refresh scores: ${e instanceof Error ? e.message : String(e)}`);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [scoreCount, scoresLoaded]);
+
   const refreshScores = React.useCallback(async () => {
     try {
       const j = await fetch('/api/library/_all/scores').then((r) => r.json());
@@ -923,6 +946,8 @@ export const LibraryView: React.FC<{ onSwitchTab?: (tab: string) => void; onExpa
   const total = useLibraryStore((s) => s.total);
   const pagesLoading = useLibraryStore((s) => s.pagesLoading);
   const pageError = useLibraryStore((s) => s.pageError);
+  const libraryOpening = useLibraryStore((s) => s.libraryOpening);
+  const indexStatus = useLibraryIndexStatus((s) => s.status);
   const entryAt = useLibraryStore((s) => s.entryAt);
   const ensureRange = useLibraryStore((s) => s.ensureRange);
   const getById = useLibraryStore((s) => s.getById);
@@ -1126,7 +1151,9 @@ export const LibraryView: React.FC<{ onSwitchTab?: (tab: string) => void; onExpa
     setSelectedEntry(id);
     setPinnedEntry(null);
     try {
-      const ids = await useLibraryStore.getState().listFilteredIds();
+      // The list's own matches: during a search index build that is the part
+      // of the library the list shows, which is where the row can be scrolled.
+      const ids = await useLibraryStore.getState().listFilteredIds({ partial: true });
       const at = ids.indexOf(id);
       if (at >= 0) {
         setSelectionNotice(null);
@@ -1181,7 +1208,7 @@ export const LibraryView: React.FC<{ onSwitchTab?: (tab: string) => void; onExpa
       // comes from the server's id list, never from the rows on screen.
       void (async () => {
         try {
-          const ids = await useLibraryStore.getState().listFilteredIds();
+          const ids = await useLibraryStore.getState().listFilteredIds({ partial: true });
           const anchorIndex = ids.indexOf(selectionAnchorId);
           const targetIndex = ids.indexOf(entry.id);
           if (anchorIndex < 0 || targetIndex < 0) {
@@ -1331,6 +1358,7 @@ export const LibraryView: React.FC<{ onSwitchTab?: (tab: string) => void; onExpa
         startSec: tail,
         color: trackColor,
         libraryEntryId: entry.id,
+        songTime: linkSongTime(entry.id),
       });
       editor.cachePeaks(clipId, peaks);
     } catch (e) {
@@ -1504,7 +1532,9 @@ export const LibraryView: React.FC<{ onSwitchTab?: (tab: string) => void; onExpa
     // re-resolves each id as it reaches it, so a track whose page was evicted
     // an hour into the set still plays.
     try {
-      const ids = await useLibraryStore.getState().listFilteredIds();
+      // partial: while the search index builds, the queue is the matches the
+      // list shows (it says how much of the library that is).
+      const ids = await useLibraryStore.getState().listFilteredIds({ partial: true });
       const at = ids.indexOf(entry.id);
       if (at >= 0) {
         setSelectionNotice(null);
@@ -1526,40 +1556,8 @@ export const LibraryView: React.FC<{ onSwitchTab?: (tab: string) => void; onExpa
     setPlayingId(entry.id);
   };
 
-  const handleImportFolder = async () => {
-    try {
-      const res = await importFolder();
-      if (res.cancelled) return;
-      await useLibraryStore.getState().refresh();
-      logInfo(
-        'library',
-        `Added ${res.entries.length} track${res.entries.length === 1 ? '' : 's'} from ${res.folder}`,
-      );
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      logError('library', `Folder import failed: ${msg}`);
-      useStatusBarStore.getState().setText(`FOLDER IMPORT FAILED: ${msg}`);
-    }
-  };
+  const handleImportFolder = importFolderToLibrary;
 
-  // Compact analytics strip at the very top of the panel — the user
-  // wanted the prior "LIBRARY ANALYSIS" section's stats hoisted up
-  // here as small chip-style features instead of taking up real
-  // estate at the bottom of the panel.
-  // Sums are over the rows in hand, not the whole library: at 200,000 entries
-  // the browser never holds them all, and the backend does not total them.
-  // The entry COUNT is the server's `total`, which is the real one.
-  const loadedStats = useMemo(() => {
-    let bytes = 0;
-    let seconds = 0;
-    let favorites = 0;
-    for (const e of entries) {
-      bytes += e.fileSizeBytes;
-      seconds += e.duration;
-      if (e.favorite) favorites += 1;
-    }
-    return { bytes, seconds, favorites };
-  }, [entries]);
   /** "200,134 tracks", with the query echoed when one is active. */
   const totalLabel = `${total.toLocaleString()} ${total === 1 ? 'track' : 'tracks'}`;
 
@@ -1708,33 +1706,11 @@ export const LibraryView: React.FC<{ onSwitchTab?: (tab: string) => void; onExpa
 
       {/* Top stats strip — compact "features" version of the old
           LIBRARY ANALYSIS section. */}
-      <div className="shrink-0 flex items-center gap-1 flex-wrap text-[8px] font-mono uppercase tracking-widest text-zinc-500 pb-1 border-b border-white/5">
-        <span
-          className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10"
-          title={searchQuery.trim() ? `Matching “${searchQuery.trim()}”` : 'Every entry in the library'}
-        >
-          <span className="text-zinc-300">{total.toLocaleString()}</span> entries
-        </span>
-        <span
-          className="px-1.5 py-0.5 rounded bg-yellow-500/10 border border-yellow-500/20"
-          title="Favorites among the rows loaded so far"
-        >
-          <Star className="w-2 h-2 fill-current inline-block text-yellow-400 -mt-0.5" />{' '}
-          <span className="text-yellow-200">{loadedStats.favorites}</span>
-        </span>
-        <span
-          className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10"
-          title={`Size of the ${loadedStats.bytes > 0 ? entries.length : 0} rows loaded so far`}
-        >
-          <span className="text-zinc-300">{formatSize(loadedStats.bytes)}</span>
-        </span>
-        <span
-          className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10"
-          title="Total length of the rows loaded so far"
-        >
-          <span className="text-zinc-300">{formatDuration(loadedStats.seconds)}</span>
-        </span>
-      </div>
+      <LibraryStatsStrip total={total} searchQuery={searchQuery} loadedRows={entries.length} />
+
+      {/* The backend opening the library: schema upgrade, first read, search
+          index build. Hidden once the library is ready. */}
+      <LibraryIndexProgress />
 
       {/* Stems running banner. Shows live phase + progress + an Abort
           button so the user can bail without right-click-finding the
@@ -2016,7 +1992,7 @@ export const LibraryView: React.FC<{ onSwitchTab?: (tab: string) => void; onExpa
                 setSelectionNotice(null);
               } catch (e) {
                 setSelectionNotice(
-                  e instanceof LibraryIdCapError
+                  e instanceof LibraryIdCapError || e instanceof LibrarySearchIndexBuildingError
                     ? e.message
                     : `Select-all failed: ${e instanceof Error ? e.message : String(e)}`,
                 );
@@ -2217,7 +2193,9 @@ export const LibraryView: React.FC<{ onSwitchTab?: (tab: string) => void; onExpa
           {total === 0 && pagesLoading === 0 && !pageError ? (
             <div className="py-8 flex flex-col items-center justify-center opacity-30 italic gap-2">
               <Database className="w-8 h-8" />
-              {searchQuery.trim() || onlyFavorites ? (
+              {libraryOpening ? (
+                <p className="text-xs font-bold not-italic">{libraryOpeningText(indexStatus)}</p>
+              ) : searchQuery.trim() || onlyFavorites ? (
                 <p>No entries match your filter.</p>
               ) : (
                 <>
@@ -2324,7 +2302,7 @@ export const LibraryView: React.FC<{ onSwitchTab?: (tab: string) => void; onExpa
             parentTitles={parentTitles}
             placeholder={allScores === null
               ? 'Loading scores…'
-              : 'No scores yet. Open a track in SCORE, pick an instrument and press MAKE.'}
+              : 'No scores yet. Open a track in SCORE, pick an instrument and press MAKE, or import a score file or a corpus piece there.'}
             onOpen={openScoreForEntry}
             onRefresh={refreshScores}
             selectedId={selectedEntryId}
@@ -2571,8 +2549,8 @@ interface LibraryActionsToolbarProps {
  *  anchored to the click. Empty selection disables destructive actions
  *  (delete / fuse / inpaint) but leaves SELECT / DOWNLOAD / OPTIONS
  *  usable so the user can act on the visible set without selecting
- *  first. */
-const LibraryActionsToolbar: React.FC<LibraryActionsToolbarProps> = ({
+ *  first. Exported so its DOWNLOAD menu is tested on its own. */
+export const LibraryActionsToolbar: React.FC<LibraryActionsToolbarProps> = ({
   selectedEntries,
   selectedCount,
   totalCount,
@@ -2626,11 +2604,8 @@ const LibraryActionsToolbar: React.FC<LibraryActionsToolbarProps> = ({
           kind: 'zip',
         });
       } else if (kind === 'lineage') {
-        result = await saveFile({
-          url: `/api/library/${entry.id}/lineage?depth=8`,
-          suggestedName: `${fileSafe(entry.title)}-lineage.json`,
-          kind: 'lineage-json',
-        });
+        // The whole family of each song, with its size said before its dialog.
+        result = await saveWholeLineage(entry, `${fileSafe(entry.title)}-lineage.json`);
       } else {
         // Build a metadata JSON client-side from what the store already
         // has cached — no backend round-trip. If the user needs the
@@ -3316,6 +3291,10 @@ const SubTabRow = React.memo<{
   // lookup can never miss the id and die silently.
   const onDragStart = (e: React.DragEvent) => {
     e.dataTransfer.setData(isMidi ? MIDI_ID_MIME : STEM_ID_MIME, rowId);
+    // A stem is its song's time: the song's entry id goes along, so the clip
+    // it lands as in EDIT reads the song's tempo, beats and downbeats.
+    const songId = isMidi ? '' : String(row.entry_id ?? row.parent_id ?? '');
+    if (songId) e.dataTransfer.setData(STEM_SONG_MIME, songId);
     e.dataTransfer.setData('text/plain', label);
     e.dataTransfer.effectAllowed = 'copy';
   };
@@ -3373,7 +3352,8 @@ const SubTabRow = React.memo<{
 SubTabRow.displayName = 'SubTabRow';
 
 
-const SubTabList: React.FC<SubTabListProps> = ({ byParent, parentTitles, kind, placeholder, onMutated, selectedId, onSelectParent }) => {
+/** The Stems and MIDI sub-tabs' list: each song's rows, with the row menu (exported for its mount test). */
+export const SubTabList: React.FC<SubTabListProps> = ({ byParent, parentTitles, kind, placeholder, onMutated, selectedId, onSelectParent }) => {
   const parentIds = Object.keys(byParent);
   // Shared ContextMenu primitive — fixes drift under .dense-layout
   // zoom and gives consistent close-on-outside behavior across the
@@ -3473,6 +3453,11 @@ const SubTabList: React.FC<SubTabListProps> = ({ byParent, parentTitles, kind, p
   if (payload?.kind === 'midi') {
     const sendable = midiIdToSendable(payload.midiId, payload.label);
     menuTitle = `MIDI · ${payload.label}`;
+    // The song this row belongs to, and its stem MIDI rows: every row of its group but the full mix (lib/stemMidiSet).
+    const parentId = parentIds.find((pid) => byParent[pid].some((r) => String(r.id ?? '') === payload.midiId));
+    const stemRows = parentId ? stemMidiRows(byParent[parentId].map((r) => ({ ...r, id: String(r.id ?? '') }))) : [];
+    const songTitle = (parentId ? parentTitles[parentId] : undefined) || payload.label;
+    const stemHint = stemRows.length ? `${stemRows.length} stem${stemRows.length === 1 ? '' : 's'}` : 'no stems';
     menuItems = [
       {
         type: 'item',
@@ -3485,6 +3470,25 @@ const SubTabList: React.FC<SubTabListProps> = ({ byParent, parentTitles, kind, p
         label: 'Send to step sequencer',
         icon: <ListOrdered className="w-3 h-3" />,
         onSelect: () => { void sendMidiIdToTarget(payload.midiId, 'step-seq'); },
+      },
+      { type: 'separator' },
+      {
+        type: 'item',
+        label: 'All stems to piano roll',
+        icon: <Piano className="w-3 h-3" />,
+        hint: stemHint,
+        title: "Every stem MIDI of this song into the piano roll, one part a stem, each on its stem's instrument and at the seconds it was transcribed at",
+        disabled: stemRows.length === 0,
+        onSelect: () => { void stemMidisToRoll(stemRows, songTitle); },
+      },
+      {
+        type: 'item',
+        label: 'All stems to EDIT as tracks',
+        icon: <Layers className="w-3 h-3" />,
+        hint: stemHint,
+        title: "Every stem MIDI of this song on an EDIT track of its own from the start of the timeline, each on its stem's instrument, the drums on a drum track",
+        disabled: stemRows.length === 0,
+        onSelect: () => { void stemMidisToEdit(stemRows, songTitle, { global: getGlobalVoice }); },
       },
       { type: 'separator' },
       {

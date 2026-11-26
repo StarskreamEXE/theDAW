@@ -44,6 +44,14 @@ export default defineConfig({
   },
   renderer: {
     root: resolve(__dirname, '../frontend'),
+    // The desktop window's own dependency cache. Vite's default,
+    // frontend/node_modules/.vite, is shared with every other dev server
+    // started from the frontend folder: the LAN HTTPS server this shell spawns
+    // (frontend/vite.lan.config.ts) and the browser-mode server. Those run a
+    // different Vite with a different config, so each rebuilt the shared cache
+    // under its own file names and the window was left asking for chunks that
+    // had been replaced: a black screen after the boot cinematic.
+    cacheDir: resolve(__dirname, '../frontend/node_modules/.vite-desktop'),
     customLogger: plainLogger,
     build: {
       outDir: resolve(__dirname, 'out/renderer'),
@@ -70,6 +78,13 @@ export default defineConfig({
     },
     server: {
       port: 5173,
+      // Never slide to 5174. The window's saved settings (every persisted store
+      // in localStorage) and its mic/MIDI permissions belong to the ORIGIN, and
+      // the port is part of it, so a silent move opened the app with all of them
+      // empty. The launchers stop first and name whatever holds 5173
+      // (python -m backend.ports --require-frontend-port); this makes a program
+      // that grabs the port after that check a loud error, not a new origin.
+      strictPort: true,
       // Bind ALL interfaces (not loopback) so a phone on the LAN can reach the
       // companion (mobile.html + the /api control-bus proxy) while the DESKTOP
       // app is the host. electron-vite/Vite default to localhost-only, which is

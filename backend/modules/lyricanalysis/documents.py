@@ -46,6 +46,7 @@ from .schema import (
     UpdateLyricDocumentRequest,
 )
 from backend.lib import paths
+from backend.lib.stamps import IncreasingClock
 
 log = logging.getLogger(__name__)
 
@@ -107,15 +108,15 @@ def new_mark_id() -> str:
 # are therefore handed out strictly increasing. They stay honest wall-clock
 # times — the nudge is a microsecond — and the counter is seeded from the
 # newest stamp already on disk so the guarantee survives a restart.
+_stamps = IncreasingClock()
 _stamp_lock = threading.Lock()
-_last_stamp = 0.0
 _stamp_seeded = False
 
 
 def _seed_stamp() -> None:
     """Read the newest stamp on disk once, so a restart cannot hand out a
     stamp behind a document written by the previous run."""
-    global _last_stamp, _stamp_seeded
+    global _stamp_seeded
     newest = 0.0
     try:
         for path in documents_dir().glob("*.json"):
@@ -128,21 +129,16 @@ def _seed_stamp() -> None:
                 newest = float(stamp)
     except OSError:
         pass
-    _last_stamp = max(_last_stamp, newest)
+    _stamps.advance_past(newest)
     _stamp_seeded = True
 
 
 def now_stamp() -> float:
     """Wall-clock, never equal to or behind the last stamp handed out."""
-    global _last_stamp
     with _stamp_lock:
         if not _stamp_seeded:
             _seed_stamp()
-        now = time.time()
-        if now <= _last_stamp:
-            now = _last_stamp + 1e-6
-        _last_stamp = now
-        return now
+    return _stamps()
 
 
 def is_document_id(doc_id: Any) -> bool:
@@ -213,13 +209,15 @@ def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
             tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
             # Windows fails the rename while any other handle has either file
             # open — a concurrent reader is enough. The write itself is done;
-            # only the publish needs the retry.
+            # only the publish needs the retry. Off Windows a rename never
+            # fails for an open handle, so a PermissionError there is a real
+            # permission fault and is raised at once.
             for attempt in range(12):
                 try:
                     os.replace(tmp, path)
                     return
                 except PermissionError:
-                    if attempt == 11:
+                    if os.name != "nt" or attempt == 11:
                         raise
                     time.sleep(0.02)
         finally:
@@ -252,7 +250,9 @@ def _read_text(path: Path) -> Optional[str]:
         except FileNotFoundError:
             return None
         except PermissionError:
-            if attempt == 11:
+            # The sharing violation is Windows only; elsewhere this is a real
+            # permission fault and no retry helps.
+            if os.name != "nt" or attempt == 11:
                 raise
             time.sleep(0.02)
     return None
@@ -459,7 +459,9 @@ def attach(doc_id: str, entry_id: str, write_lyrics: bool = False) -> LyricDocum
         lyrics_service.save_doc(
             lyrics_service.normalize_doc(
                 entry_id,
-                PutLyricsRequest(text=doc.text, source="manual"),
+                PutLyricsRequest(
+                    text=doc.text, source="manual", language=doc.language or None
+                ),
                 lyrics_service.load_doc(entry_id),
             )
         )
@@ -477,11 +479,15 @@ def import_from_entry(req: ImportLyricDocumentRequest) -> LyricDocument:
     if title is None:
         raise KeyError(entry_id)
     bundle = lyrics_service.get_bundle(entry_id)
-    text = str((bundle.get("doc") or {}).get("text") or "")
+    song = bundle.get("doc") or {}
+    text = str(song.get("text") or "")
     return create(
         CreateLyricDocumentRequest(
             title=_clean_title(req.title) or title or DEFAULT_TITLE,
             text=text,
+            # The song's words are in the song's language; a Latin lyric
+            # imported as English would be analysed as English.
+            language=str(song.get("language") or "en"),
             entry_id=entry_id,
         )
     )

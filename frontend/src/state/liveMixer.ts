@@ -35,14 +35,21 @@
  * Honesty / scope: live updates cover the MIXER params (volume/pan/mute/solo)
  * plus per-clip mute (a retained gain gate per scheduled clip). Structural clip
  * edits (add/remove/split/move) made WHILE playing take effect on the next
- * play, same as a hardware mixer wouldn't re-cut tape mid-take.
+ * play, same as a hardware mixer wouldn't re-cut tape mid-take. The one
+ * exception is a MIDI clip EDIT's synths play live: lib/editMidiScheduler
+ * re-reads the clips on every tick, so its notes, program, gain and fades
+ * follow an edit made while playing. A volume or pan automation lane edited
+ * while playing is written onto its param again as well
+ * (`rearmEditedNativeLanes`).
  */
 import {
   useEditorStore,
-  freezeSignature,
+  activeTrackInstrument,
+  documentFreezeSignature,
   sampleLane,
   automationTargetKey,
   clipPeakGain,
+  isFxAutomationKind,
   type AudioClip,
   type EditorTrack,
   type AutomationLane,
@@ -59,15 +66,42 @@ import {
 } from './playerStore';
 import { logError, logWarn } from './logStore';
 import {
-  ensureSoundfontReady,
-  isLiveSynthReady,
-  liveNoteOn,
-  liveNoteOff,
-  liveAllNotesOff,
-  routeMidiChannel,
-  resetMidiRouting,
-  useSoundfontStore,
+  ensureEditBanks,
+  editChannelPressure,
+  editControllerChange,
+  editNoteOn,
+  editNoteOff,
+  editPitchWheel,
+  editPitchWheelRange,
+  editAllNotesOff,
+  routeEditChannel,
+  parkEditRouting,
+  getGlobalVoice,
 } from '../lib/soundfontEngine';
+import {
+  EDIT_MIDI_HIDDEN_LOOKAHEAD_SEC,
+  EDIT_MIDI_LOOKAHEAD_SEC,
+  EDIT_MIDI_TICK_MS,
+  EditMidiScheduler,
+  clipLiveSlots,
+  clipLiveTiming,
+  type EditMidiSink,
+} from '../lib/editMidiScheduler';
+import {
+  externalOnlyChannels,
+  passMidiSink,
+  startTrackRoutes,
+  startTransportClock,
+  stopTrackOutputs,
+  tickTrackOutputs,
+  trackOutputsActive,
+} from './midiOutBus';
+import { beatToTime, timeToBeat } from '../lib/tempoMap';
+import { NO_PROGRAM, clipVoice, effectiveProgramFor, isExternalOnly, isPercussionTrack, type GlobalVoice } from '../lib/clipProgram';
+import { planEditChannels, type EditChannelPlan } from '../lib/editChannels';
+import { trackMembers } from '../lib/mpeRotation';
+import { userBanksByEditBank } from '../lib/editBankBanks';
+import { useSoundBankStore } from './soundBankStore';
 import { applyFadeAutomation, type AudioParamLike, type FadeClip } from '../lib/clipFade';
 import { warpSegments, type WarpMarker, type WarpSegment } from '../lib/audioWarp';
 import {
@@ -83,7 +117,8 @@ import {
 } from '../lib/rackEffects';
 import { broadcastVstTransport } from '../lib/vstLive/vstLiveNode';
 import { hookVstSessionUnload, vstSessions } from '../lib/vstLive/sessionRegistry';
-import { createProjectSessions } from '../lib/vstLive/projectSessions';
+import { ROLL_HOLDER, SWAY_HOLDER, createProjectSessions } from '../lib/vstLive/projectSessions';
+import { InstrumentLivePass, planInstrumentTracks, type InstrumentLiveTrack } from '../lib/vstLive/instrumentLive';
 import { entryLatencySamples, useVstLiveStore, type VstLiveEntryState } from './vstLiveStore';
 import { sliceChunks, type AudioChunk } from '../lib/audioAnalysis';
 import {
@@ -102,6 +137,11 @@ import {
   type CompRegion,
 } from '../lib/clipComp';
 import { isMidiClip } from '../lib/clipEditTarget';
+import { clipNoteSpan } from '../lib/rollClip';
+import { stepClock } from '../lib/rollTempo';
+import { editTempoAtSec } from '../lib/editTimeMap';
+import { hasMidiNotes } from '../lib/midiRender';
+import { midiRenderPending, requestMidiRender } from './midiRenderQueue';
 import type { ChainEntry } from './effectChainStore';
 import {
   CONN_SIDECHAIN,
@@ -228,13 +268,25 @@ let unsubEditor: (() => void) | null = null;
 let lastMixSig = '';
 let lastCompSig = ''; // last alignment written by syncTrackLatency (skip no-op writes)
 let lastTimePush = 0; // throttle playerStore.currentTime writes
-let midiTimers: number[] = []; // setTimeout handles for scheduled MIDI note on/off
+let midiTimer = 0; // setInterval handle driving the live MIDI scheduler (lib/editMidiScheduler)
+let clockTimer = 0; // setInterval handle sending MIDI clock ahead to the tracks' clocked ports (state/midiOutBus)
+// One envelope gain per track with live MIDI: its channels -> this -> the
+// track's gain node. It carries the playing clip's gain and fades.
+let midiEnvGains = new Map<string, GainNode>();
 // Per-clip mute gates retained at schedule time, keyed by clip id. Structural
 // clip edits still require a re-schedule; muted is the one clip property gated
 // live, so the editor-store subscription flips these gains mid-playback.
 let clipMuteGains = new Map<string, GainNode>();
 let lastClipMuteSig = '';
-let liveMidiActive = false; // true while MIDI clips play via the live synth (vs their bounce)
+// The MIDI clips this pass synthesises live (planLiveMidi); every other MIDI
+// clip plays its bounced audio.
+let liveMidiPlan: LiveMidiPlan = emptyLiveMidiPlan();
+// The MIDI clips a track's VST3 instrument plays this pass (lib/vstLive/instrumentLive): neither
+// EDIT's synths nor the clip audio path touch them.
+let instrumentPlan: InstrumentLiveTrack[] = [];
+let instrumentClips: ReadonlySet<string> = new Set();
+/** Does this pass play `clipId` some other way than its audio (EDIT's synths or a VST3 instrument)? */
+const playsWithoutAudio = (clipId: string): boolean => liveMidiPlan.liveClipIds.has(clipId) || instrumentClips.has(clipId);
 let autoFxTimer = 0; // setInterval handle for the FX-param automation lookahead
 
 // Session-local master bus + psychoacoustic insert rack. Every track's panner
@@ -285,11 +337,13 @@ function effectiveVol(t: EditorTrack, anySolo: boolean): number {
 }
 
 /** Keys of native (vol/pan) targets that have an enabled automation lane, so the
- *  manual reconcile leaves those params to the scheduled envelope while playing. */
-function automatedNativeKeys(): Set<string> {
+ *  manual reconcile leaves those params to the scheduled envelope while playing.
+ *  A lane with no points schedules nothing (`scheduleAutomation`), so it is not
+ *  counted and its fader still decides. Exported for its test. */
+export function automatedNativeKeys(): Set<string> {
   const keys = new Set<string>();
   for (const lane of useEditorStore.getState().automationLanes) {
-    if (!lane.enabled) continue;
+    if (!lane.enabled || lane.points.length === 0) continue;
     const k = lane.target.kind;
     if (k === 'trackVolume' || k === 'trackPan') keys.add(automationTargetKey(lane.target));
   }
@@ -469,7 +523,8 @@ export function releaseOnce(pins: readonly DecodePin[]): () => void {
 
 /** The clip fields the decode side reads: its own blob, and its takes' blobs. */
 export interface DecodableClip {
-  audioBlob: Blob;
+  /** Absent on a piano-roll clip that holds no render: it has nothing to decode. */
+  audioBlob?: Blob;
   takes?: ClipTake[];
   comp?: CompRegion[];
   activeTakeIndex?: number;
@@ -485,6 +540,7 @@ export interface DecodableClip {
  * play. So a clip that is not comped decodes exactly what it always did.
  */
 function clipBlobs(clip: DecodableClip): Blob[] {
+  if (!clip.audioBlob) return [];
   if (!isComped(clip)) return [clip.audioBlob];
   const out: Blob[] = [clip.audioBlob];
   for (const take of clip.takes ?? []) {
@@ -990,13 +1046,7 @@ function liveMasterVstChain(): ChainEntry[] {
   const s = useEditorStore.getState();
   if (s.masterVstChain.length === 0) return [];
   if (s.previewMode === 'frozen' && s.frozenMaster) {
-    const sig = freezeSignature({
-      clips: s.clips,
-      tracks: s.tracks,
-      masterFxChain: s.masterFxChain,
-      masterVstChain: s.masterVstChain,
-      bpm: s.bpm,
-    });
+    const sig = documentFreezeSignature(s, getGlobalVoice());
     if (sig === s.frozenMaster.sig) return [];
   }
   return [...s.masterVstChain];
@@ -1020,6 +1070,9 @@ function applyMasterVstChainLive(): void {
   const chain = liveMasterVstChain();
   const full = JSON.stringify(chain);
   if (full === lastMasterVstFullSig) return;
+  // A master VST lane reads back by the latency ahead of its plugin, and a
+  // plugin added, moved or bypassed here moves that figure.
+  refreshMasterAutomationDelays();
   const had = masterVstChainHandle !== null;
   if (had !== chain.length > 0) { buildMasterBus(); return; }
   lastMasterVstFullSig = full;
@@ -1500,7 +1553,16 @@ const NO_CHAIN_DELAYS: ChainAutomationDelays = { panSec: 0, prefix: {} };
  *  — the master rack is downstream of the sum, so it has no comp row and the
  *  alignment pass never hears about it. */
 let trackChainDelays = new Map<string, { sig: string; value: ChainAutomationDelays }>();
+/** The same per BUS: a bus insert's lane reads back by what its own rack puts ahead of it. */
+let busChainDelays = new Map<string, { sig: string; value: ChainAutomationDelays }>();
 let masterChainDelays: { sig: string; value: ChainAutomationDelays } = { sig: '\0', value: NO_CHAIN_DELAYS };
+
+/** The master's two racks in the order the audio meets them: the rack, then the
+ *  VST chain. A master VST entry's prefix counts the whole rack ahead of it. */
+const masterAutomationChain = (): ChainEntry[] => {
+  const s = useEditorStore.getState();
+  return s.masterVstChain.length === 0 ? s.masterFxChain : [...s.masterFxChain, ...s.masterVstChain];
+};
 
 /** Topology AND params: `RackLatencySpec` may be a function of an entry's params,
  *  so a knob turn can move these numbers. The same `JSON.stringify` gate the live
@@ -1519,7 +1581,7 @@ const computeChainDelays = (
  *  track pass so `applyMasterChainLive` — which fires on a master knob drag —
  *  does not re-stringify every track's chain to answer a question about one. */
 function refreshMasterAutomationDelays(): void {
-  const chain = useEditorStore.getState().masterFxChain;
+  const chain = masterAutomationChain();
   const sampleRate = getEngineOutputInfo()?.sampleRate;
   const sig = chainDelaySig(chain, sampleRate);
   if (sig === masterChainDelays.sig) return;
@@ -1540,6 +1602,13 @@ function refreshAutomationDelays(): void {
     next.set(t.id, prev && prev.sig === sig ? prev : { sig, value: computeChainDelays(entries, sampleRate) });
   }
   trackChainDelays = next;
+  const nextBus = new Map<string, { sig: string; value: ChainAutomationDelays }>();
+  for (const b of s.buses) {
+    const sig = chainDelaySig(b.fxChain, sampleRate);
+    const prev = busChainDelays.get(b.id);
+    nextBus.set(b.id, prev && prev.sig === sig ? prev : { sig, value: computeChainDelays(b.fxChain, sampleRate) });
+  }
+  busChainDelays = nextBus;
   refreshMasterAutomationDelays();
 }
 
@@ -1558,11 +1627,40 @@ function panDelaySecFor(trackId: string | undefined): number {
   return trackChainDelays.get(trackId)?.value.panSec ?? 0;
 }
 
-/** How far BACK an FX lane on this entry has to read its value, in seconds. */
-function fxPrefixSecFor(master: boolean, trackId: string | undefined, entryId: string): number {
-  if (master) return masterChainDelays.value.prefix[entryId] ?? 0;
-  if (!trackId) return 0;
-  return trackChainDelays.get(trackId)?.value.prefix[entryId] ?? 0;
+/** Per bus: how late the audio entering it runs behind the timeline in the
+ *  live mix (`busInputLeadSec`). Refreshed by `syncTrackLatency`. */
+let busInputLeads = new Map<string, number>();
+
+/**
+ * How late, in seconds, the audio ENTERING bus `busId` runs behind the timeline
+ * in a compensated mix. Every track's comp holds `maxSec` less its whole path
+ * to the master, so what arrives at a bus still has the bus's own rack and
+ * every bus below it to pass: it is `maxSec` less those. 0 with no latency
+ * anywhere. The offline render reads the same figure (lib/renderCore), so a
+ * bus lane lands on the audio it was drawn for in both.
+ */
+export function busInputLeadSec(
+  graph: RoutingGraph,
+  busId: string,
+  maxSec: number,
+  chainSec: (busId: string) => number,
+): number {
+  let below = chainSec(busId);
+  let cur = outputOf(graph, busId);
+  for (let hops = 0; cur !== null && cur !== MASTER_ID && hops <= graph.nodes.length; hops += 1) {
+    below += chainSec(cur);
+    cur = outputOf(graph, cur);
+  }
+  return Math.max(0, maxSec - below);
+}
+
+/** How far BACK an FX lane on this entry has to read its value, in seconds.
+ *  `owner` is the lane's `trackId`: the track's, or for a busFx lane the bus's. */
+function fxPrefixSecFor(kind: AutomationTarget['kind'], owner: string | undefined, entryId: string): number {
+  if (kind === 'masterFx') return masterChainDelays.value.prefix[entryId] ?? 0;
+  if (!owner) return 0;
+  if (kind === 'busFx') return (busInputLeads.get(owner) ?? 0) + (busChainDelays.get(owner)?.value.prefix[entryId] ?? 0);
+  return trackChainDelays.get(owner)?.value.prefix[entryId] ?? 0;
 }
 
 /** Timeline position the FX writer reads a lane at: the frame's transport
@@ -1609,6 +1707,12 @@ function syncTrackLatency(): void {
   // all. Gating this call on the write-skip below reports a clamp once and
   // then never again, and never un-reports one that clears (R1 finding 6).
   noteCompClamp(rows, s.tracks, { graph: s.routing, buses: s.buses });
+  // What reaches each bus is late by the comps above it, so a bus insert's
+  // lane reads back by that much more than its own rack (`fxPrefixSecFor`).
+  const maxSec = rows.reduce((m, r) => Math.max(m, r.latencySec), 0);
+  const busChains = new Map(s.buses.map((b) => [b.id, b.fxChain]));
+  const chainSec = (id: string): number => chainLatencyReport(busChains.get(id) ?? [], { sampleRate: ctx.sampleRate }).totalSec;
+  busInputLeads = new Map(s.buses.map((b) => [b.id, busInputLeadSec(s.routing, b.id, maxSec, chainSec)]));
   // Skip the writes when the alignment has not moved, so a knob turn (which
   // reaches here because a declaration MAY depend on params) does not put a
   // `setTargetAtTime` on every track for numbers that are already there.
@@ -2475,9 +2579,11 @@ function scheduleClips(clips: AudioClip[], fromSec: number): void {
     // Muted clips are not scheduled at all; a mute toggled DURING playback is
     // handled live by the clip's mute gate (see applyClipMutesLive).
     if (clip.muted) continue;
-    // When the live synth drives MIDI, skip the clip's bounced audio so we don't
-    // double up; scheduleMidiClips plays its notes instead.
-    if (liveMidiActive && isMidiClip(clip)) continue;
+    // A clip the live synth or a VST3 instrument plays skips its bounced audio
+    // so we don't double up; scheduleMidiClips / scheduleInstrumentTracks play its notes instead.
+    if (playsWithoutAudio(clip.id)) continue;
+    // A MIDI clip with no render has no audio to play (start() queued its render).
+    if (!clip.audioBlob) continue;
     const nodes = trackNodes.get(clip.trackId);
     if (!nodes) continue;
     // One resolver per clip. For everything that is not comped it hands over the
@@ -2508,6 +2614,7 @@ function scheduleClips(clips: AudioClip[], fromSec: number): void {
  *  positions depend on a comp edit. (The teleport loop below reads the active
  *  take's buffer for the same reason.) */
 function chunksFor(clip: AudioClip): AudioChunk[] {
+  if (!clip.audioBlob) return [];
   const buf = peekDecoded(getEngineCtx(), clip.audioBlob);
   if (!buf) return [];
   let chunks = analysisCache.get(clip.audioBlob);
@@ -2543,7 +2650,7 @@ function scheduleTeleports(clips: AudioClip[], fromSec: number): void {
     if (!nodes) continue;
     const insts = nodes.fx.instances();
     const trackClips = clips.filter(
-      (c) => c.trackId === t.id && !c.muted && !(liveMidiActive && isMidiClip(c)),
+      (c) => c.trackId === t.id && !c.muted && !playsWithoutAudio(c.id),
     );
 
     for (const entry of teleEntries) {
@@ -2553,6 +2660,7 @@ function scheduleTeleports(clips: AudioClip[], fromSec: number): void {
       const events: { when: number; x: number; y: number; z: number }[] = [];
       let idx = 0;
       for (const clip of trackClips) {
+        if (!clip.audioBlob) continue;
         const buf = peekDecoded(ctx, clip.audioBlob);
         if (!buf) continue;
         const offset = Math.min(clip.offsetIntoSource, Math.max(0, buf.duration - 0.01));
@@ -2783,7 +2891,8 @@ export function applyEnvelopeEvents(
 
 /** Re-arm ONE native lane's envelope on its AudioParam from `fromSec`. Used by
  *  play/seek (via `scheduleAutomation`) and by a touch punch-out, which hands the
- *  param back to the lane the gesture just wrote into.
+ *  param back to the lane the gesture just wrote into. A lane edited while
+ *  playing is re-armed through it as well (`rearmEditedNativeLanes`).
  *
  *  VOLUME is written at the chain input and takes no delay — its breakpoints land
  *  on the same node time the clip scheduler maps them to. PAN is written after the
@@ -2812,6 +2921,10 @@ function scheduleLaneNative(lane: AutomationLane, fromSec: number): void {
 
 /** Schedule every enabled native lane's envelope from `fromSec`. */
 function scheduleAutomation(fromSec: number): void {
+  // Every lane is armed from the store here, so an edit still waiting for its
+  // re-arm is covered. Its diff was taken against the pass being replaced and
+  // must not be applied to this one.
+  dropPendingRearm();
   const ed = useEditorStore.getState();
   const holds = ed.automationHolds;
   for (const lane of ed.automationLanes) {
@@ -2859,41 +2972,59 @@ function applyFxAutomationFrame(): void {
   useEditorStore.getState().advanceAutomationHolds(t);
   const ed = useEditorStore.getState();
 
-  const byEntry = new Map<string, { master: boolean; trackId?: string; entryId: string; values: Record<string, number> }>();
+  const byEntry = new Map<string, { kind: AutomationTarget['kind']; owner?: string; entryId: string; values: Record<string, number> }>();
   for (const lane of ed.automationLanes) {
     if (!lane.enabled || lane.points.length === 0) continue;
     const { kind, trackId, entryId, paramKey } = lane.target;
-    if ((kind !== 'trackFx' && kind !== 'masterFx') || !entryId || !paramKey) continue;
-    const v = sampleLane(lane, fxLaneSampleTime(t, fxPrefixSecFor(kind === 'masterFx', trackId, entryId), totalDur));
+    if (!isFxAutomationKind(kind) || !entryId || !paramKey) continue;
+    const v = sampleLane(lane, fxLaneSampleTime(t, fxPrefixSecFor(kind, trackId, entryId), totalDur));
     if (v == null) continue;
     const mapKey = `${kind}|${trackId ?? ''}|${entryId}`;
     let acc = byEntry.get(mapKey);
-    if (!acc) { acc = { master: kind === 'masterFx', trackId, entryId, values: {} }; byEntry.set(mapKey, acc); }
+    if (!acc) { acc = { kind, owner: trackId, entryId, values: {} }; byEntry.set(mapKey, acc); }
     acc.values[paramKey] = v;
   }
 
   for (const acc of byEntry.values()) {
-    if (acc.master) {
-      if (!masterChain) continue;
-      const entry = ed.masterFxChain.find((e) => e.id === acc.entryId);
-      if (!entry || !entry.enabled) continue;
-      masterChain.updateParams(acc.entryId, { ...entry.params, ...acc.values });
-    } else {
-      if (!acc.trackId) continue;
-      const n = trackNodes.get(acc.trackId);
-      const entry = ed.tracks.find((tr) => tr.id === acc.trackId)?.fxChain?.find((e) => e.id === acc.entryId);
-      if (!n || !entry || !entry.enabled) continue;
-      n.fx.updateParams(acc.entryId, { ...entry.params, ...acc.values });
-    }
+    const target = fxAutomationTargetOf(acc.kind, acc.owner, acc.entryId, ed);
+    if (!target) continue;
+    // A `p<index>` key reaches a hosted plugin's parameter through the same
+    // `updateParams` a rack knob does (lib/vstLive/vstLiveNode pushParams).
+    target.handle.updateParams(acc.entryId, { ...target.entry.params, ...acc.values });
   }
+}
+
+/**
+ * The live chain an FX lane's values are pushed into, and the entry they merge
+ * over: the master rack or the master VST chain for a masterFx lane (the entry
+ * id says which), the bus strip's rack for a busFx lane, the track strip's for
+ * a trackFx lane. Null when the chain is not built or the entry is gone or
+ * bypassed: a bypassed entry is not in the live graph.
+ */
+function fxAutomationTargetOf(
+  kind: AutomationTarget['kind'],
+  owner: string | undefined,
+  entryId: string,
+  ed: ReturnType<typeof useEditorStore.getState>,
+): { handle: ChainHandle; entry: ChainEntry } | null {
+  const on = (entry: ChainEntry | undefined, handle: ChainHandle | null | undefined) =>
+    entry && entry.enabled && handle ? { handle, entry } : null;
+  if (kind === 'masterFx') {
+    const rack = ed.masterFxChain.find((e) => e.id === entryId);
+    if (rack) return on(rack, masterChain);
+    return on(ed.masterVstChain.find((e) => e.id === entryId), masterVstChainHandle);
+  }
+  if (!owner) return null;
+  if (kind === 'busFx') {
+    return on(ed.buses.find((b) => b.id === owner)?.fxChain.find((e) => e.id === entryId), busNodes.get(owner)?.fx);
+  }
+  return on(ed.tracks.find((tr) => tr.id === owner)?.fxChain?.find((e) => e.id === entryId), trackNodes.get(owner)?.fx);
 }
 
 function startFxAutomation(): void {
   stopFxAutomation();
   const ed = useEditorStore.getState();
-  const hasFxLane = ed.automationLanes.some(
-    (l) => l.enabled && (l.target.kind === 'trackFx' || l.target.kind === 'masterFx'),
-  );
+  const hasFxLane = ed.automationLanes.some((l) => l.enabled && isFxAutomationKind(l.target.kind));
   // The same timer is the HOLD clock. An armed mode (touch/latch/write) has to run
   // it even in a project with no FX lane at all, because a latch or write hold
   // writes its value forward frame by frame — without the timer a held fader would
@@ -2957,91 +3088,712 @@ export function automationReleaseNative(target: AutomationTarget): void {
   scheduleLaneNative(lane, currentTransportSec());
 }
 
+/** One step of a native-lane re-arm: what happens to one volume or pan param. */
+export interface NativeLaneRearmStep {
+  key: string;
+  target: AutomationTarget;
+  action: 'schedule' | 'release';
+  /** On a `schedule`, the lane to arm. On a `release`, the lane the param is
+   *  taken from, read for the value it is playing. */
+  lane?: AutomationLane;
+}
+
 /**
- * Schedule live-synth note on/off for every MIDI clip at or after `fromSec`.
- * Notes fire via timers aligned to the transport (preview-accurate); the offline
- * export keeps using the sample-accurate render path. One synth channel per track
- * (16-channel cap); per-track volume/pan are not yet applied to MIDI, but mute and
- * solo are honored by skipping the track.
+ * What an edit to the automation lanes means for the native (volume / pan)
+ * params of a pass that is already playing. `prev` and `next` are the lane list
+ * before and after the edit, `holds` is the store's `automationHolds`.
+ *
+ * Only `trackVolume` and `trackPan` lanes are read. An FX lane is sampled every
+ * frame by the lookahead writer and a MIDI CC lane by the MIDI scheduler, so
+ * both follow an edit already.
+ *
+ * A lane OWNS its param when it is enabled and has at least one point, the rule
+ * `scheduleAutomation` and `automatedNativeKeys` apply. Per target:
+ *
+ *   - The same lane object on both sides is skipped. The store replaces only the
+ *     lane it edits, so every other lane keeps its identity.
+ *   - A target with a hold is skipped. A record pass is riding that param, and
+ *     `scheduleAutomation` makes the same exception.
+ *   - A lane that owns the param after the edit is a `schedule`: its envelope is
+ *     written again from the transport position.
+ *   - A lane that owned the param before and does not now (its last point
+ *     deleted, the lane disabled, the lane removed) is a `release`: the param
+ *     goes back to the fader, from the value that lane is playing.
+ *   - A lane that owns it on neither side changes nothing. The fader had the
+ *     param and keeps it.
+ *
+ * Pure, so the rule is tested without an AudioContext.
  */
-function scheduleMidiClips(clips: AudioClip[], fromSec: number): void {
+export function nativeLaneRearmPlan(
+  prev: readonly AutomationLane[],
+  next: readonly AutomationLane[],
+  holds: Record<string, unknown>,
+): NativeLaneRearmStep[] {
+  const owns = (lane: AutomationLane): boolean => lane.enabled && lane.points.length > 0;
+  const nativeByKey = (lanes: readonly AutomationLane[]): Map<string, AutomationLane> => {
+    const byKey = new Map<string, AutomationLane>();
+    for (const lane of lanes) {
+      if (lane.target.kind !== 'trackVolume' && lane.target.kind !== 'trackPan') continue;
+      const key = automationTargetKey(lane.target);
+      // Two lanes on one target (only a damaged file has them): the last one that
+      // owns the param is the one `scheduleAutomation` leaves on it.
+      const seen = byKey.get(key);
+      if (!seen || owns(lane) || !owns(seen)) byKey.set(key, lane);
+    }
+    return byKey;
+  };
+  const before = nativeByKey(prev);
+  const after = nativeByKey(next);
+  const plan: NativeLaneRearmStep[] = [];
+  for (const [key, lane] of after) {
+    const was = before.get(key);
+    if (was === lane || holds[key]) continue;
+    if (owns(lane)) plan.push({ key, target: lane.target, action: 'schedule', lane });
+    else if (was && owns(was)) plan.push({ key, target: lane.target, action: 'release', lane: was });
+  }
+  for (const [key, was] of before) {
+    if (after.has(key) || holds[key] || !owns(was)) continue;
+    plan.push({ key, target: was.target, action: 'release', lane: was }); // the lane is gone
+  }
+  return plan;
+}
+
+/** How long an edit waits for its re-arm, and so the shortest gap between two.
+ *  A keyframe drag writes its lane on every pointer move, and each re-arm
+ *  cancels and rewrites a whole envelope. */
+const REARM_MIN_MS = 30;
+/** The lane list the live params were last armed from, kept while an edit to it
+ *  has not been applied yet. Null when the params are up to date. */
+let rearmFromLanes: readonly AutomationLane[] | null = null;
+let rearmTimer = 0; // setTimeout handle while a re-arm is waiting
+
+/**
+ * The automation lanes were edited while playing: put the edit on the live
+ * volume / pan params. `start()` writes each envelope once, so without this an
+ * edit is heard only after the next play or seek.
+ *
+ * ONE re-arm runs REARM_MIN_MS after the first edit it covers and reads the
+ * lanes as they are then. So a drag re-arms at most once per wait, its last
+ * write is always applied, and an edit made of several store writes is applied
+ * whole, never from inside the first of them.
+ *
+ * `prev` is the lane list from before the edit. The first one not yet applied
+ * is kept, so the re-arm diffs from the lanes the params are really on.
+ */
+function rearmEditedNativeLanes(prev: readonly AutomationLane[]): void {
+  if (rearmFromLanes === null) rearmFromLanes = prev;
+  if (!rearmTimer) rearmTimer = window.setTimeout(applyNativeLaneRearm, REARM_MIN_MS);
+}
+
+/** Run the waiting re-arm: plan it from the store as it is now, then write each step. */
+function applyNativeLaneRearm(): void {
+  rearmTimer = 0;
+  const from = rearmFromLanes;
+  rearmFromLanes = null;
+  if (!from || !playing) return;
   const ed = useEditorStore.getState();
-  const tracks = ed.tracks;
-  const anySolo = tracks.some((t) => t.solo);
-  const trackById = new Map<string, EditorTrack>(tracks.map((t): [string, EditorTrack] => [t.id, t]));
-  const globalProgram = useSoundfontStore.getState().activeProgram;
-
-  // One synth channel per track that has MIDI clips (16-channel cap).
-  const channelOf = new Map<string, number>();
-  let nextCh = 0;
-  for (const clip of clips) {
-    if (clip.muted || !isMidiClip(clip) || channelOf.has(clip.trackId)) continue;
-    if (nextCh > 15) break;
-    channelOf.set(clip.trackId, nextCh++);
-  }
-
-  // Point each of those channels at its track's gain node, so live MIDI runs
-  // through the same fader -> insert FX -> panner -> master rack path its bounced
-  // audio takes on export. Channels with no MIDI track stay on the engine master,
-  // which is what the piano roll and MIDI panel preview through.
-  for (const [trackId, ch] of channelOf) {
-    const node = trackNodes.get(trackId);
-    if (node) routeMidiChannel(ch, node.gain);
-  }
-
-  for (const clip of clips) {
-    if (!isMidiClip(clip)) continue;
-    // Clips muted before play schedule no notes; mute is ALSO re-checked at
-    // note-fire time below, so muting a sounding clip lands mid-playback.
-    if (clip.muted) continue;
-    const track = trackById.get(clip.trackId);
-    if (!track || effectiveVol(track, anySolo) <= 0) continue; // honor mute/solo
-    const channel = channelOf.get(clip.trackId);
-    if (channel === undefined) continue; // beyond the 16-instrument cap
-    const program = clip.instrumentProgram ?? track.instrumentProgram ?? globalProgram;
-    const bpm = clip.sourceBpm ?? ed.bpm ?? 120;
-    const stepSec = 60 / Math.max(40, bpm) / 4;
-    const offsetIntoSource = clip.offsetIntoSource ?? 0;
-    for (const n of clip.sourcePianoRoll ?? []) {
-      // Notes are positioned in SOURCE time; the clip is a window onto that
-      // source. Subtract the trim offset and clamp to the clip's length, exactly
-      // as MidiClipNotes does when drawing them. Without this, splitClipAt — which
-      // copies the whole sourcePianoRoll into BOTH halves — made a split MIDI clip
-      // play its entire pattern twice, while the on-screen notes showed it once.
-      const relStart = n.step * stepSec - offsetIntoSource;
-      const relEnd = relStart + Math.max(1, n.length) * stepSec;
-      if (relEnd <= 0 || relStart >= clip.durationSec) continue; // outside this clip's window
-      const onSec = clip.startSec + Math.max(0, relStart);
-      // Clamp the note-off to the clip edge so a note running past the trim point
-      // is cut there rather than sustaining beyond the clip.
-      const offSec = clip.startSec + Math.min(clip.durationSec, relEnd);
-      if (offSec <= fromSec || onSec < fromSec) continue; // finished, or already sounding
-      const onDelay = Math.max(0, (onSec - fromSec) * 1000);
-      const offDelay = Math.max(onDelay + 10, (offSec - fromSec) * 1000);
-      const midi = n.note;
-      const vel = n.velocity;
-      const clipId = clip.id;
-      midiTimers.push(window.setTimeout(() => {
-        // Structural edits (moved/resized/added notes) still need a re-schedule,
-        // but mute is re-read from the editor store at fire time so muting a
-        // sounding MIDI clip lands mid-playback like an audio clip's gate.
-        const live = useEditorStore.getState().clips.find((c) => c.id === clipId);
-        if (live?.muted) return;
-        liveNoteOn(channel, program, midi, vel);
-      }, onDelay));
-      // The note-off always fires: a note-off for a note that was skipped is
-      // harmless, and skipping it would leave a stuck note when the clip is
-      // muted between a note's on and off timers.
-      midiTimers.push(window.setTimeout(() => liveNoteOff(channel, midi), offDelay));
+  const fromSec = currentTransportSec();
+  for (const step of nativeLaneRearmPlan(from, ed.automationLanes, ed.automationHolds)) {
+    // The guard `scheduleAutomation` uses: a lane that cannot be written is a
+    // lane that does not play, and the other lanes still get theirs.
+    try {
+      if (step.action === 'release') releaseNativeToFader(step.target, ed.tracks, step.lane, fromSec);
+      else if (step.lane) scheduleLaneNative(step.lane, fromSec);
+    } catch (e) {
+      logError('editor', `Automation lane skipped: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
 }
 
-/** Cancel pending MIDI note timers and silence the synth. */
+/** Hand a native param back to its fader: drop what the lane had scheduled and
+ *  glide to the stored value, the write `applyMixLive` makes.
+ *
+ *  `was` is the lane the param was armed from. Its value at `fromSec` is pinned
+ *  first, the same anchor `scheduleLaneNative` writes after its cancel. A cancel
+ *  in the middle of a ramp puts the param back at the ramp's start, and without
+ *  the pin the glide would open with that step. */
+function releaseNativeToFader(
+  target: AutomationTarget,
+  tracks: readonly EditorTrack[],
+  was: AutomationLane | undefined,
+  fromSec: number,
+): void {
+  const param = nativeParamFor(target);
+  const track = tracks.find((t) => t.id === target.trackId);
+  if (!param || !track) return; // no live strip, or the track went with its lane
+  const now = getEngineCtx().currentTime;
+  const leaving = was ? sampleLane(was, fromSec) : null;
+  param.cancelScheduledValues(now);
+  if (leaving !== null) param.setValueAtTime(leaving, now);
+  param.setTargetAtTime(
+    target.kind === 'trackVolume' ? volumeOf(track) : clamp(track.pan, -1, 1), now, RAMP_TC,
+  );
+}
+
+/** Forget a re-arm that has not run. A pass that ended has nothing left to
+ *  write to, and a pass being armed takes every lane from the store. */
+function dropPendingRearm(): void {
+  if (rearmTimer) { window.clearTimeout(rearmTimer); rearmTimer = 0; }
+  rearmFromLanes = null;
+}
+
+/** One note of a MIDI clip on the transport, in seconds. */
+export interface MidiNoteTime {
+  note: number;
+  velocity: number;
+  onSec: number;
+  offSec: number;
+}
+
+/**
+ * When each note of a MIDI clip sounds on the transport, for playback from
+ * `fromSec`. Notes are positioned in SOURCE time; the clip is a window onto that
+ * source, so the trim offset is subtracted and the note-off clamps to the clip's
+ * length, exactly as MidiClipNotes draws them. Without this, splitClipAt (which
+ * copies the whole sourcePianoRoll into BOTH halves) made a split MIDI clip play
+ * its entire pattern twice, while the on-screen notes showed it once. A note that
+ * has finished, or is already sounding at `fromSec`, is left out of this list
+ * (live playback starts a sounding note at the start point, lib/editMidiScheduler). Each note keeps
+ * its own length (clipNoteSpan), so a run shorter than a 16th stays detached.
+ * A clip with a tempo map (`sourceTempoMap`) times each note through it
+ * (lib/rollTempo stepClock), so its ritardandos and fermatas play live as they
+ * render.
+ */
+export function midiClipNoteTimes(
+  clip: Pick<AudioClip, 'startSec' | 'durationSec' | 'offsetIntoSource' | 'sourcePianoRoll' | 'sourceBpm' | 'sourceTempoMap'>,
+  fallbackBpm: number | undefined,
+  fromSec: number,
+): MidiNoteTime[] {
+  const clock = stepClock(clip.sourceBpm ?? fallbackBpm ?? 120, clip.sourceTempoMap);
+  const offsetIntoSource = clip.offsetIntoSource ?? 0;
+  const out: MidiNoteTime[] = [];
+  for (const n of clip.sourcePianoRoll ?? []) {
+    const { relStart, relEnd } = clipNoteSpan(n, clock, offsetIntoSource);
+    if (relEnd <= 0 || relStart >= clip.durationSec) continue; // outside this clip's window
+    const onSec = clip.startSec + Math.max(0, relStart);
+    // Clamp the note-off to the clip edge so a note running past the trim point
+    // is cut there rather than sustaining beyond the clip.
+    const offSec = clip.startSec + Math.min(clip.durationSec, relEnd);
+    if (offSec <= fromSec || onSec < fromSec) continue; // finished, or already sounding
+    out.push({ note: n.note, velocity: n.velocity, onSec, offSec });
+  }
+  return out;
+}
+
+/** What EDIT's live MIDI plays in one pass. */
+export interface LiveMidiPlan {
+  /** The clips synthesised live. Every other MIDI clip plays its bounced audio. */
+  liveClipIds: Set<string>;
+  /** The live channels of each track with a live clip (lib/editChannels): one, or one per bent lane and one more. */
+  channels: EditChannelPlan;
+}
+
+/** A plan with nothing live: every MIDI clip plays its bounce. */
+export function emptyLiveMidiPlan(): LiveMidiPlan {
+  return { liveClipIds: new Set(), channels: planEditChannels([]) };
+}
+
+/**
+ * The silent MIDI clips of a pass (no render, not played live) the LOG names:
+ * those whose render is not already waiting or running (`pending`, the render
+ * queue's midiRenderPending). A seek or a loop wrap starts a new pass while
+ * those renders run, and each part is named once, when its render is asked for.
+ */
+export function silentMidiToReport<T extends { id: string }>(silent: readonly T[], pending: (clipId: string) => boolean): T[] {
+  return silent.filter((c) => !pending(c.id));
+}
+
+/** The fields of a clip the live MIDI plan reads. */
+export type LiveMidiClip = Pick<
+  AudioClip,
+  | 'id'
+  | 'trackId'
+  | 'muted'
+  | 'instrumentProgram'
+  | 'instrumentBank'
+  | 'sourceKind'
+  | 'sourcePianoRoll'
+  | 'sourceRollNotes'
+  | 'sourceLanes'
+  | 'sourceBends'
+> &
+  Partial<Pick<AudioClip, 'sourceRollPart'>>;
+/** The fields of a track the live MIDI plan reads. */
+export type LiveMidiTrack = Pick<EditorTrack, 'id' | 'instrumentProgram' | 'isPercussion'> &
+  Partial<Pick<EditorTrack, 'instrument' | 'mpeChannels' | 'instrumentBank' | 'instrumentBankId' | 'externalOnly'>>;
+
+/**
+ * Decide which MIDI clips play live and on which channels. A clip plays live
+ * when it has a program (lib/clipProgram effectiveProgramFor) and its track gets
+ * its channels; a clip with no program, or on a track past the last channel,
+ * plays the audio it was bounced with. Tracks take channels in track order,
+ * melodic tracks never on a drum channel and percussion tracks always on one.
+ * A melodic track whose clips bend takes one channel per bent lane and one its
+ * other lanes share (lib/editMidiScheduler clipLiveSlots), the most any of its
+ * clips needs, so each lane bends on its own channel as it does in the bounce,
+ * and the member channels its expressive notes rotate across (lib/mpeRotation,
+ * the track's `mpeChannels`).
+ */
+export function planLiveMidi(
+  clips: readonly LiveMidiClip[],
+  tracks: readonly LiveMidiTrack[],
+  global: GlobalVoice,
+): LiveMidiPlan {
+  const trackById = new Map(tracks.map((t): [string, LiveMidiTrack] => [t.id, t]));
+  const wanted = new Map<string, string[]>();
+  const slots = new Map<string, number>();
+  for (const clip of clips) {
+    if (clip.muted || !isMidiClip(clip)) continue;
+    const track = trackById.get(clip.trackId);
+    // An external-only track plays live to its MIDI port with no instrument of theDAW's.
+    if (!track || (!isExternalOnly(track) && effectiveProgramFor(clip, track, global) === undefined)) continue;
+    // A track whose instrument slot holds a VST3 plays through it, not on EDIT's synths
+    // (activeTrackInstrument is null on an external-only track).
+    if (activeTrackInstrument(track)) continue;
+    const ids = wanted.get(track.id);
+    if (ids) ids.push(clip.id);
+    else wanted.set(track.id, [clip.id]);
+    slots.set(
+      track.id,
+      Math.max(
+        slots.get(track.id) ?? 1,
+        // Counted as the scheduler times the clip: an external-only track plays with no program of theDAW's; a voice in a user bank may take more articulation channels.
+        clipLiveSlots(
+          clip,
+          isPercussionTrack(track),
+          isExternalOnly(track) ? NO_PROGRAM : effectiveProgramFor(clip, track, global),
+          trackMembers(track.mpeChannels),
+          null,
+          isExternalOnly(track) ? 0 : (clipVoice(clip, track, global).bank ?? 0),
+        ),
+      ),
+    );
+  }
+  const channels = planEditChannels(
+    tracks
+      .filter((t) => wanted.has(t.id))
+      .map((t) => ({ id: t.id, percussion: isPercussionTrack(t), channels: slots.get(t.id) ?? 1 })),
+  );
+  const liveClipIds = new Set<string>();
+  for (const [trackId, ids] of wanted) {
+    if (channels.channelOf.has(trackId)) for (const id of ids) liveClipIds.add(id);
+  }
+  return { liveClipIds, channels };
+}
+
+/**
+ * The MIDI clips that play live when they are heard: every clip planLiveMidi
+ * plays live, and each muted clip that would play live were the muted clips of
+ * its track unmuted (the other tracks as they are). Mute decides whether a
+ * part sounds, not how: a muted part's header says how it plays when heard
+ * (its M key says it is muted), and EDIT decides from this whether a part
+ * needs a render, so muting a part never renders it or drops what it holds.
+ *
+ * One more plan answers every muted clip at once: with every clip unmuted, a
+ * track that still gets its channels gets them with fewer tracks competing
+ * too (channels go out in track order, and a track that fits keeps fitting
+ * when fewer take them before it). Only a muted clip whose track that plan
+ * drops past the last channel gets a plan of its own, with just its track's
+ * muted clips unmuted.
+ */
+export function liveMidiIfHeard(
+  clips: readonly LiveMidiClip[],
+  tracks: readonly LiveMidiTrack[],
+  global: GlobalVoice,
+  plan: LiveMidiPlan = planLiveMidi(clips, tracks, global),
+): Set<string> {
+  const out = new Set(plan.liveClipIds);
+  if (!clips.some((c) => c.muted && isMidiClip(c))) return out;
+  const allHeard = planLiveMidi(clips.map((c) => (c.muted ? { ...c, muted: false } : c)), tracks, global);
+  const dropped = new Set(allHeard.channels.dropped);
+  const crowded = new Map<string, Set<string>>();
+  for (const c of clips) {
+    if (!c.muted || !isMidiClip(c)) continue;
+    if (allHeard.liveClipIds.has(c.id)) out.add(c.id);
+    else if (dropped.has(c.trackId)) {
+      const ids = crowded.get(c.trackId);
+      if (ids) ids.add(c.id);
+      else crowded.set(c.trackId, new Set([c.id]));
+    }
+  }
+  for (const ids of crowded.values()) {
+    const trial = planLiveMidi(clips.map((c) => (ids.has(c.id) ? { ...c, muted: false } : c)), tracks, global);
+    for (const id of ids) if (trial.liveClipIds.has(id)) out.add(id);
+  }
+  return out;
+}
+
+/** How a track's MIDI clips sound in EDIT, for the track header's status. */
+export interface LiveMidiTrackStatus {
+  /** 'live': EDIT's synths play the notes; 'bounce': the rendered audio plays. */
+  mode: 'live' | 'bounce';
+  /** Live to its MIDI out port alone (an external-only track): no synth of theDAW's sounds it. */
+  external?: boolean;
+  /** Why, in a few words, for the status's title. */
+  reason: string;
+  /** Channels the track plays on while live. */
+  channels: number;
+}
+
+/**
+ * The status of every track with a MIDI clip: live on EDIT's synths (with its
+ * channel count) or on its bounce, and why. It reads the plan play() makes
+ * (planLiveMidi), so the header says what the next pass will do; a soundfont
+ * that fails to load still sends every clip to its bounce, which the LOG reports.
+ */
+export function liveMidiTrackStatus(
+  clips: readonly LiveMidiClip[],
+  tracks: readonly LiveMidiTrack[],
+  global: GlobalVoice,
+): Map<string, LiveMidiTrackStatus> {
+  const plan = planLiveMidi(clips, tracks, global);
+  const out = new Map<string, LiveMidiTrackStatus>();
+  const midiTracks = new Set(clips.filter((c) => isMidiClip(c) && !c.muted).map((c) => c.trackId));
+  const dropped = new Set(plan.channels.dropped);
+  for (const t of tracks) {
+    if (!midiTracks.has(t.id)) continue;
+    if (activeTrackInstrument(t)) {
+      out.set(t.id, {
+        mode: 'live',
+        channels: 1,
+        reason: 'Plays live through its VST3 instrument; bounces, freezes and exports print through it',
+      });
+      continue;
+    }
+    const chans = plan.channels.channelsOf.get(t.id);
+    if (chans && isExternalOnly(t)) {
+      out.set(t.id, {
+        mode: 'live',
+        external: true,
+        channels: chans.length,
+        reason: "External only: its notes go to its MIDI out port on the audio clock, and no synth of theDAW's plays them",
+      });
+    } else if (chans) {
+      out.set(t.id, {
+        mode: 'live',
+        channels: chans.length,
+        reason: chans.length > 1
+          ? `Plays live on the audio clock, on ${chans.length} channels: its bending lanes each bend on their own. A clip with no rendered audio renders when exported`
+          : 'Plays live on the audio clock. A clip with no rendered audio renders when exported',
+      });
+    } else if (dropped.has(t.id)) {
+      out.set(t.id, { mode: 'bounce', channels: 0, reason: 'Past the last live channel: plays its rendered audio, rendered for it when it has none' });
+    } else {
+      out.set(t.id, { mode: 'bounce', channels: 0, reason: 'No instrument: plays its rendered audio, rendered for it when it has none. Pick one to play it live' });
+    }
+  }
+  return out;
+}
+
+/** One note EDIT's live MIDI plays, timed in seconds from the pass start. */
+export interface LiveMidiNote {
+  clipId: string;
+  channel: number;
+  program: number;
+  /** The bank select sent before `program` (lib/clipProgram clipBank); 0 is the General MIDI set. */
+  bank: number;
+  midi: number;
+  velocity: number;
+  onDelaySec: number;
+  offDelaySec: number;
+}
+
+/**
+ * The notes of every live clip (planLiveMidi) that start at or after
+ * `fromSec`, with the channel and program each plays on, timed as the live
+ * scheduler times them (lib/editMidiScheduler clipLiveTiming: the notes the
+ * bounce renders from, each on its lane's channel when its lanes bend). Mute
+ * and solo are honoured by skipping the track. The scheduler also starts the
+ * notes already sounding at `fromSec`; this list leaves them out.
+ */
+export function liveMidiNotes(
+  clips: readonly AudioClip[],
+  tracks: readonly EditorTrack[],
+  plan: LiveMidiPlan,
+  global: GlobalVoice,
+  fromSec: number,
+  projectBpm: number | undefined,
+): LiveMidiNote[] {
+  const anySolo = tracks.some((t) => t.solo);
+  const trackById = new Map<string, EditorTrack>(tracks.map((t): [string, EditorTrack] => [t.id, t]));
+  const out: LiveMidiNote[] = [];
+  for (const clip of clips) {
+    if (!plan.liveClipIds.has(clip.id) || clip.muted) continue;
+    const track = trackById.get(clip.trackId);
+    if (!track || muteSoloFactor(track, anySolo) <= 0) continue; // honor mute/solo
+    const chans = plan.channels.channelsOf.get(clip.trackId);
+    const program = effectiveProgramFor(clip, track, global);
+    if (!chans?.length || program === undefined) continue;
+    // The bank select the scheduler sends: the clip's, its track's or the picker's program's (lib/clipProgram clipVoice).
+    const bank = clipVoice(clip, track, global).bank ?? 0;
+    for (const n of clipLiveTiming(clip, projectBpm, isPercussionTrack(track), program, trackMembers(track.mpeChannels), null, bank).notes) {
+      if (n.on < fromSec || n.off <= fromSec) continue;
+      const onDelaySec = n.on - fromSec;
+      out.push({
+        clipId: clip.id,
+        channel: chans[Math.min(n.slot, chans.length - 1)],
+        program: n.program ?? program,
+        bank: n.program !== undefined ? (n.bank ?? 0) : bank,
+        midi: n.midi,
+        velocity: n.velocity,
+        onDelaySec,
+        offDelaySec: Math.max(onDelaySec + 0.01, n.off - fromSec),
+      });
+    }
+  }
+  return out;
+}
+
+/** How many EDIT banks a plan's channels need once its external-only tracks' channels are left out (they sound on no synth). */
+export function internalBanks(channels: EditChannelPlan, tracks: readonly LiveMidiTrack[]): number {
+  let banks = 0;
+  for (const t of tracks) {
+    if (isExternalOnly(t)) continue;
+    for (const ch of channels.channelsOf.get(t.id) ?? []) banks = Math.max(banks, Math.floor(ch / 16) + 1);
+  }
+  return banks;
+}
+
+/** The live MIDI scheduler, one for the session: it outlives a pass so a seek sees what the pass before it queued. */
+let midiScheduler: EditMidiScheduler | null = null;
+
+/** Seconds each tick schedules ahead: short while the page shows, long while it is hidden and timers slow to about once a second. */
+const midiLookaheadSec = (): number =>
+  typeof document !== 'undefined' && document.hidden ? EDIT_MIDI_HIDDEN_LOOKAHEAD_SEC : EDIT_MIDI_LOOKAHEAD_SEC;
+
+/** This pass's track outputs (state/midiOutBus): what EDIT's synths are told also goes to each track's MIDI port. Null with none. */
+let trackOut: EditMidiSink | null = null;
+
+/** The live channels of this pass's external-only tracks: they go to the tracks' ports and to no synth of theDAW's. */
+let externalChans: ReadonlySet<number> = new Set();
+
+/** EDIT's synths, less an external-only track's channels, and the tracks' MIDI output ports while a pass has any. */
+const liveSink: EditMidiSink = passMidiSink(
+  {
+    noteOn: editNoteOn,
+    noteOff: editNoteOff,
+    wheel: editPitchWheel,
+    wheelRange: editPitchWheelRange,
+    // Every controller number, raw: a part's, a note's timbre, the reverb send and a track's trackMidiCc lanes.
+    control: editControllerChange,
+    pressure: editChannelPressure,
+  },
+  () => trackOut,
+  () => externalChans,
+);
+
+/** An audio-context time as performance.now() milliseconds, the clock Web MIDI stamps messages with. */
+function contextToPerf(ctx: AudioContext): (t: number) => number {
+  return (t: number) => {
+    const stamp = typeof ctx.getOutputTimestamp === 'function' ? ctx.getOutputTimestamp() : null;
+    if (stamp && typeof stamp.contextTime === 'number' && typeof stamp.performanceTime === 'number') {
+      return stamp.performanceTime + (t - stamp.contextTime) * 1000;
+    }
+    return performance.now() + (t - ctx.currentTime) * 1000;
+  };
+}
+
+function liveMidiScheduler(): EditMidiScheduler {
+  if (!midiScheduler) {
+    midiScheduler = new EditMidiScheduler({
+      now: () => getEngineCtx().currentTime,
+      sink: liveSink,
+      clips: () => useEditorStore.getState().clips,
+      tracks: () => useEditorStore.getState().tracks,
+      global: getGlobalVoice,
+      projectBpm: () => useEditorStore.getState().bpm,
+      envelope: (trackId) => midiEnvGains.get(trackId)?.gain ?? null,
+      lookaheadSec: midiLookaheadSec,
+      // A MIDI track's controller lanes (trackMidiCc) play with its notes.
+      automation: () => useEditorStore.getState().automationLanes,
+    });
+  }
+  return midiScheduler;
+}
+
+/** Where this pass's live MIDI stops scheduling: the loop's end while the loop plays, else the song's end. */
+function liveMidiEndSec(fromSec: number): () => number {
+  return () => {
+    const ed = useEditorStore.getState();
+    const loop = ed.loopEnabled && ed.loopEnd - ed.loopStart > 0.05 && fromSec < ed.loopEnd;
+    return loop ? Math.min(ed.loopEnd, totalDur) : totalDur;
+  };
+}
+
+/**
+ * Play every live MIDI clip from `fromSec` on EDIT's synths, on the audio
+ * clock (lib/editMidiScheduler): each track's channels feed an envelope gain
+ * that carries the playing clip's gain and fades, then the track's gain node,
+ * so live MIDI runs through the same fader -> insert FX -> panner -> master rack
+ * path its bounced audio takes on export. The scheduler is anchored where the
+ * pass's audio is (startCtxTime, startOffsetSec) and ticks every
+ * EDIT_MIDI_TICK_MS.
+ */
+function scheduleMidiClips(fromSec: number, plan: LiveMidiPlan): void {
+  const ctx = getEngineCtx();
+  for (const [trackId, chans] of plan.channels.channelsOf) {
+    const node = trackNodes.get(trackId);
+    if (!node) continue;
+    const env = ctx.createGain();
+    env.gain.value = 1;
+    env.connect(node.gain);
+    midiEnvGains.set(trackId, env);
+    for (const ch of chans) routeEditChannel(ch, env);
+  }
+  const scheduler = liveMidiScheduler();
+  // A track with a MIDI output sends what it plays to that port too; an external-only track sends it there alone.
+  const ed = useEditorStore.getState();
+  externalChans = externalOnlyChannels(ed.tracks, plan.channels.channelsOf);
+  trackOut = startTrackRoutes({ tracks: ed.tracks, channelsOf: plan.channels.channelsOf, now: () => ctx.currentTime, toPerf: contextToPerf(ctx) });
+  scheduler.start(
+    { liveClipIds: plan.liveClipIds, channelsOf: plan.channels.channelsOf },
+    fromSec,
+    startCtxTime,
+    liveMidiEndSec(fromSec),
+  );
+  midiTimer = window.setInterval(() => scheduler.tick(), EDIT_MIDI_TICK_MS);
+}
+
+/**
+ * MIDI clock, song position and Start/Continue to every port a track sends
+ * clock to, for a pass that plays `fromSec` at the pass's anchor, on EDIT's
+ * tempo map, whatever the pass plays (an arrangement of audio alone too),
+ * ticked ahead on its own timer until the pass stops.
+ */
+function startPassClock(fromSec: number): void {
+  const ctx = getEngineCtx();
+  const ed = useEditorStore.getState();
+  const tempoMap = ed.tempoMap;
+  const started = startTransportClock({
+    tracks: ed.tracks,
+    fromSec,
+    anchorCtx: startCtxTime,
+    now: () => ctx.currentTime,
+    toPerf: contextToPerf(ctx),
+    beatAt: (sec) => timeToBeat(tempoMap, sec),
+    secAt: (beat) => beatToTime(tempoMap, beat),
+    lookaheadSec: midiLookaheadSec(),
+  });
+  if (started) clockTimer = window.setInterval(() => tickTrackOutputs(midiLookaheadSec()), EDIT_MIDI_TICK_MS);
+}
+
+/** Stop the live MIDI scheduler and silence EDIT's synths. The preview synth (the roll, the arpeggiator, the keyboard) keeps sounding. */
 function clearMidiTimers(): void {
-  for (const id of midiTimers) clearTimeout(id);
-  midiTimers = [];
-  liveAllNotesOff();
+  if (midiTimer) {
+    clearInterval(midiTimer);
+    midiTimer = 0;
+  }
+  if (clockTimer) {
+    clearInterval(clockTimer);
+    clockTimer = 0;
+  }
+  if (midiScheduler?.isRunning) {
+    midiScheduler.stop();
+    const { late, skipped } = midiScheduler.stats;
+    if (late + skipped > 0) {
+      logWarn('editor', `Live MIDI fell behind the audio clock: ${late} note(s) started late, ${skipped} skipped (the app was busy or hidden)`);
+    }
+  }
+  // The tracks' MIDI ports: every note they were sent ends, and a clocked port gets Stop.
+  if (trackOutputsActive()) {
+    const ctx = getEngineCtx();
+    stopTrackOutputs(contextToPerf(ctx)(ctx.currentTime));
+  }
+  trackOut = null;
+  externalChans = new Set();
+  editAllNotesOff();
+  clearInstrumentTracks();
+}
+
+/* ── VST3 instruments, live ──────────────────────────────────────────────────
+   A track whose instrument slot holds a VST3 plays its MIDI through that plugin's
+   live host session (lib/vstLive/instrumentLive). Its branch: a silent source
+   feeds the instrument's `vst3` node (the same live node every hosted plugin
+   uses, keyed by the entry id, so the session outlives the pass), whose output
+   goes through an envelope gain (the playing clip's gain and fades) into the
+   track's fader, inserts and panner, like the synths' channels. Audio clips on
+   the same track keep their own path and never pass through the instrument. */
+
+export interface InstrumentBranch {
+  source: ConstantSourceNode;
+  env: GainNode;
+  chain: ChainHandle;
+}
+
+/**
+ * One instrument track's live branch: a silent source feeds the instrument's
+ * `vst3` node (the plugin makes the sound from the notes it is sent), whose
+ * output passes an envelope gain into `trackGain`. Nothing else enters the
+ * source, so the track's audio clips, which liveMixer schedules straight into
+ * `trackGain`, play dry beside the instrument and never through it.
+ */
+export function buildInstrumentBranch(
+  ctx: BaseAudioContext,
+  trackGain: AudioNode,
+  entry: ChainEntry,
+  build: typeof buildEffectChain = buildEffectChain,
+): InstrumentBranch {
+  const source = ctx.createConstantSource();
+  source.offset.value = 0;
+  const env = ctx.createGain();
+  env.gain.value = 1;
+  env.connect(trackGain);
+  const chain = build(ctx, source, env, [entry]);
+  source.start();
+  return { source, env, chain };
+}
+let instrumentBranches = new Map<string, InstrumentBranch>();
+let instrumentPass: InstrumentLivePass | null = null;
+let instrumentTimer = 0;
+
+function liveInstrumentPass(): InstrumentLivePass {
+  if (!instrumentPass) {
+    instrumentPass = new InstrumentLivePass({
+      now: () => getEngineCtx().currentTime,
+      clips: () => useEditorStore.getState().clips,
+      tracks: () => useEditorStore.getState().tracks,
+      global: getGlobalVoice,
+      projectBpm: () => useEditorStore.getState().bpm,
+      port: (entryId) => {
+        const client = vstSessions.get(entryId)?.client;
+        if (!client?.sendMidi || !client.midiPanic) return null;
+        // A host built before the midi op answers it with an error: leave it alone.
+        if (client.ready && client.acceptsMidi !== true) return null;
+        return { sendMidi: (events) => client.sendMidi?.(events), midiPanic: () => client.midiPanic?.() };
+      },
+      sampleRate: (entryId) => vstSessions.get(entryId)?.client.sampleRate || getEngineCtx().sampleRate,
+      latencySamples: (entryId) => entryLatencySamples(useVstLiveStore.getState().entries[entryId]),
+      envelope: (trackId) => instrumentBranches.get(trackId)?.env.gain ?? null,
+      lookaheadSec: midiLookaheadSec,
+    });
+  }
+  return instrumentPass;
+}
+
+/** Build each instrument track's branch and start its notes, anchored with the pass's audio. */
+function scheduleInstrumentTracks(fromSec: number, plan: readonly InstrumentLiveTrack[]): void {
+  const ctx = getEngineCtx();
+  for (const t of plan) {
+    const node = trackNodes.get(t.trackId);
+    if (!node) continue;
+    instrumentBranches.set(t.trackId, buildInstrumentBranch(ctx, node.gain, t.entry));
+  }
+  liveInstrumentPass().start(plan, fromSec, startCtxTime, liveMidiEndSec(fromSec));
+  instrumentTimer = window.setInterval(() => instrumentPass?.tick(), EDIT_MIDI_TICK_MS);
+}
+
+/** End the instrument pass (each plugin releases what it holds) and take the branches down. */
+function clearInstrumentTracks(): void {
+  if (instrumentTimer) {
+    clearInterval(instrumentTimer);
+    instrumentTimer = 0;
+  }
+  instrumentPass?.stop();
+  for (const b of instrumentBranches.values()) {
+    try { b.source.stop(); } catch { /* never started */ }
+    try { b.chain.dispose(); b.source.disconnect(); b.env.disconnect(); } catch { /* gone */ }
+  }
+  instrumentBranches = new Map();
 }
 
 /** Stop + disconnect every scheduled source (does not tear down track nodes). */
@@ -3063,9 +3815,16 @@ function clearSources(): void {
   clearMidiTimers();
   // Release per-channel synth routing while the track nodes it points at are
   // still alive. clearSources() runs at the top of every start() and from
-  // stop/pause/dispose, so this is always ahead of disposeTrackNodes().
-  resetMidiRouting();
+  // stop/pause/dispose, so this is always ahead of disposeTrackNodes(). The
+  // banks are parked off the master too: a note the scheduler had already
+  // queued then sounds nowhere (soundfontEngine parkEditRouting).
+  parkEditRouting();
+  for (const env of midiEnvGains.values()) {
+    try { env.disconnect(); } catch { /* already gone */ }
+  }
+  midiEnvGains = new Map();
   stopFxAutomation();
+  dropPendingRearm(); // stop, pause, the end and a restart all end the pass here
 }
 
 function stopClock(): void {
@@ -3176,8 +3935,52 @@ async function start(fromSec: number): Promise<void> {
     try { await ctx.resume(); } catch { /* will retry on next gesture */ }
   }
 
+  // Decide which MIDI clips play live. A clip with a program (its own, its
+  // track's, or the global picker's while soundfonts are on) is synthesised on
+  // EDIT's synths; a clip with none keeps playing its bounced audio, so users
+  // who never touch soundfonts see no behavior change or surprise soundfont
+  // load. When the synths cannot load, every clip plays its bounce.
+  const plan = planLiveMidi(clips, ed.tracks, getGlobalVoice());
+  if (plan.channels.dropped.length > 0) {
+    logWarn('editor', `${plan.channels.dropped.length} MIDI track(s) past the last live channel play their bounced audio`);
+  }
+  if (plan.liveClipIds.size > 0) {
+    // The synths the pass sounds: none for an external-only track's channels, which only its port hears.
+    // Each synth holds only the user banks its tracks select (lib/editBankBanks).
+    const needs = userBanksByEditBank(plan.channels.channelsOf, clips, ed.tracks, getGlobalVoice(), useSoundBankStore.getState().banks);
+    const ready = await ensureEditBanks(internalBanks(plan.channels, ed.tracks), needs);
+    if (token !== playToken) return;
+    liveMidiPlan = ready ? plan : emptyLiveMidiPlan();
+  } else {
+    liveMidiPlan = plan;
+  }
+  // A MIDI clip that holds no render and will not play live this pass (the
+  // synths did not load, or its track is past the last live channel) has
+  // nothing to sound: it is rendered, one clip at a time, and plays from the
+  // next pass on. One the plan plays live whose synths did not load keeps its
+  // render ('keep'): EDIT's upkeep ('cache') renders nothing for, and drops the
+  // automatic render of, a clip the plan plays live.
+  // The tracks whose instrument slot plays their MIDI through a VST3.
+  instrumentPlan = planInstrumentTracks(clips, ed.tracks);
+  instrumentClips = new Set(instrumentPlan.flatMap((t) => [...t.liveClipIds]));
+  const silent = clips.filter((c) => !c.muted && hasMidiNotes(c) && !c.audioBlob && !playsWithoutAudio(c.id));
+  if (silent.length > 0) {
+    // A seek or a loop wrap starts a new pass while those renders run: the
+    // LOG names a part once, when its render is first asked for.
+    const fresh = silentMidiToReport(silent, midiRenderPending);
+    if (fresh.length > 0) {
+      logWarn('editor', `${fresh.length} MIDI clip(s) cannot play live this pass and hold no render; rendering them now: ${fresh.slice(0, 4).map((c) => c.label).join(', ')}${fresh.length > 4 ? ', …' : ''}`);
+    }
+    for (const c of silent) {
+      requestMidiRender(c.id, plan.liveClipIds.has(c.id) ? 'keep' : 'cache').catch((e) => logError('editor', `MIDI render failed for "${c.label}": ${e instanceof Error ? e.message : String(e)}`));
+    }
+  }
+
+  // Only what this pass plays from audio is decoded: a clip the synths play
+  // live skips its cached render, so a 24-part score does not decode 24 renders
+  // nobody hears.
   try {
-    await ensureDecoded(clips);
+    await ensureDecoded(clips.filter((c) => !playsWithoutAudio(c.id)));
   } catch (e) {
     // The clips that DID decode before the failure are pinned; nothing is going
     // to schedule them now, so they are released here rather than held until the
@@ -3187,22 +3990,6 @@ async function start(fromSec: number): Promise<void> {
     return;
   }
   if (token !== playToken) return; // superseded by a newer start()
-
-  // Decide MIDI playback mode. Drive notes through the live synth only when the
-  // user opted into a soundfont (global picker) or assigned an instrument to a
-  // clip/track; otherwise keep playing the clip's bounced audio, so users who
-  // never touch soundfonts see no behavior change or surprise soundfont load.
-  const wantLiveMidi =
-    clips.some(isMidiClip) &&
-    (useSoundfontStore.getState().useSoundfont ||
-      clips.some((c) => isMidiClip(c) && c.instrumentProgram !== undefined) ||
-      ed.tracks.some((t) => t.instrumentProgram !== undefined));
-  if (wantLiveMidi) {
-    liveMidiActive = isLiveSynthReady() ? true : await ensureSoundfontReady();
-    if (token !== playToken) return;
-  } else {
-    liveMidiActive = false;
-  }
 
   // (Re)assert ourselves as the live transport — a library track played in the
   // meantime may have cleared it via playerStore.load().
@@ -3220,6 +4007,11 @@ async function start(fromSec: number): Promise<void> {
   // `outputLatencySec()` for the pass about to start — the playhead reads it
   // every frame and must not open on the previous project's number.
   syncTrackLatency();
+  // Time the live MIDI clips before the anchor is taken, so a long score's
+  // note walk is not charged to its first window.
+  if (liveMidiPlan.liveClipIds.size > 0) {
+    liveMidiScheduler().prepare({ liveClipIds: liveMidiPlan.liveClipIds, channelsOf: liveMidiPlan.channels.channelsOf });
+  }
   startCtxTime = ctx.currentTime;
   startOffsetSec = begin;
   lastTimePush = 0;
@@ -3229,7 +4021,9 @@ async function start(fromSec: number): Promise<void> {
   scheduleTeleports(clips, begin);
   scheduleAutomation(begin); // native vol/pan envelopes onto their AudioParams
   startFxAutomation();        // ~40 Hz lookahead writer for FX-param lanes
-  if (liveMidiActive) scheduleMidiClips(clips, begin);
+  if (liveMidiPlan.liveClipIds.size > 0) scheduleMidiClips(begin, liveMidiPlan);
+  if (instrumentPlan.length > 0) scheduleInstrumentTracks(begin, instrumentPlan);
+  startPassClock(begin);
 
   playing = true;
   usePlayerStore.setState({
@@ -3291,6 +4085,13 @@ async function start(fromSec: number): Promise<void> {
           useEditorStore.getState().beginAutomationPass(currentTransportSec());
         }
       }
+      // A volume or pan lane edited mid-playback: a keyframe added, dragged or
+      // deleted, a lane bypassed or cleared, an undo. Gated on the slice
+      // reference like the others, so the 60 Hz playhead tick never reaches it.
+      // The plan then skips every lane object the edit left alone.
+      if (state.automationLanes !== prev.automationLanes) {
+        rearmEditedNativeLanes(prev.automationLanes);
+      }
       // Clip mute is the one clip property applied live; every other clip edit
       // is structural and lands on the next (re)schedule.
       if (state.clips !== prev.clips) {
@@ -3312,8 +4113,12 @@ async function start(fromSec: number): Promise<void> {
   broadcastVstTransport({
     playing: true,
     positionSamples: Math.round(begin * ctx.sampleRate),
-    tempoBpm: ed.bpm,
+    // The tempo the arrangement's tempo map plays where the pass starts.
+    tempoBpm: currentBpm(begin),
     discontinuity: true,
+    // `begin` is where the timeline is at this context time, so a plugin whose
+    // host goes live later in the pass is told where the pass has got to.
+    atSec: startCtxTime,
   });
 
   rafId = requestAnimationFrame(tick);
@@ -3394,7 +4199,7 @@ export function pause(): void {
   broadcastVstTransport({
     playing: false,
     positionSamples: Math.round(elapsed * getEngineCtx().sampleRate),
-    tempoBpm: currentBpm(),
+    tempoBpm: currentBpm(elapsed),
     discontinuity: false,
   });
 }
@@ -3412,9 +4217,10 @@ export function stop(): void {
   broadcastVstTransport({ playing: false, positionSamples: 0, tempoBpm: currentBpm(), discontinuity: true });
 }
 
-/** The project tempo for the plugin play head; 0 when there is none to give. */
-function currentBpm(): number {
-  const bpm = useEditorStore.getState().bpm;
+/** The tempo at timeline second `atSec` under the arrangement's tempo map, for
+ *  the plugin play head; 0 when there is none to give. */
+function currentBpm(atSec = 0): number {
+  const bpm = editTempoAtSec(useEditorStore.getState().tempoMap, atSec);
   return Number.isFinite(bpm) && bpm > 0 ? bpm : 0;
 }
 
@@ -3446,14 +4252,28 @@ export function reactivate(): void {
  * was spawned BY the first Play (the song opened dry until it had loaded) and a plugin removed
  * with the transport stopped kept its host process until the next Play.
  */
+/**
+ * Every chain entry of the EDIT project a plugin host may be held for: the
+ * master VST chain, each track's instrument and inserts, and each bus's
+ * inserts. A bus's plugins are held the same way as a track's: loaded with the
+ * project, not first spawned by Play. `createProjectSessions` keeps the hosted
+ * ones among them.
+ */
+export function projectVstEntries(
+  ed: Pick<ReturnType<typeof useEditorStore.getState>, 'masterVstChain' | 'tracks' | 'buses'>,
+): ChainEntry[] {
+  const out: ChainEntry[] = [...ed.masterVstChain];
+  for (const t of ed.tracks) {
+    if (t.instrument) out.push(t.instrument);
+    if (t.fxChain) out.push(...t.fxChain);
+  }
+  for (const b of ed.buses) out.push(...b.fxChain);
+  return out;
+}
+
 const projectSessions = createProjectSessions({
   registry: vstSessions,
-  entries: () => {
-    const ed = useEditorStore.getState();
-    const out: ChainEntry[] = [...ed.masterVstChain];
-    for (const t of ed.tracks) if (t.fxChain) out.push(...t.fxChain);
-    return out;
-  },
+  entries: () => projectVstEntries(useEditorStore.getState()),
   sampleRate: () => getEngineCtx().sampleRate,
 });
 let unsubProjectSessions: (() => void) | null = null;
@@ -3471,7 +4291,11 @@ export function attach(): () => void {
     // Gated on the rack-bearing slices BY REFERENCE, like the live-edit subscription in start():
     // the 60 Hz playhead tick leaves both untouched.
     unsubProjectSessions = useEditorStore.subscribe((state, prev) => {
-      if (state.tracks !== prev.tracks || state.masterVstChain !== prev.masterVstChain) projectSessions.reconcile();
+      if (
+        state.tracks !== prev.tracks
+        || state.masterVstChain !== prev.masterVstChain
+        || state.buses !== prev.buses
+      ) projectSessions.reconcile();
     });
   }
   projectSessions.reconcile();
@@ -3505,7 +4329,9 @@ export function dispose(): void {
   // 10 s grace timer meant for a rebuild; nothing is coming back here.
   if (unsubProjectSessions) { unsubProjectSessions(); unsubProjectSessions = null; }
   projectSessions.reset(); // closeAll takes the sessions; the next attach() holds them afresh
-  vstSessions.closeAll();
+  // The piano roll's part instruments and the SWAY cockpit's plugins are not
+  // EDIT's: the MIDI tab and the SWAY tab keep playing them.
+  vstSessions.closeAll({ keepHeldBy: [ROLL_HOLDER, SWAY_HOLDER] });
   broadcastVstTransport({ playing: false, positionSamples: 0, tempoBpm: 0, discontinuity: true });
   // Cleared, not re-seeded: the next start() builds a fresh graph and calls
   // resetRoutingSigs itself, and a stale signature here would let the first

@@ -27,6 +27,7 @@ import shutil
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Optional
@@ -35,8 +36,10 @@ from . import media_roots
 from .db import (
     DEFAULT_DELETE_BATCH,
     DEFAULT_SORT,
+    DISK_READ_PENDING_KEY,
     EntryFilters,
     LibraryDB,
+    LibraryProgress,
     bounded_provider_slug,
     derived_provider_wire,
     resolved_provider_slug,
@@ -49,8 +52,16 @@ from .provider import (
     provider_wire_fields,
 )
 from backend.lib import paths
+from backend.lib.fswalk import walk_files
 
 log = logging.getLogger(__name__)
+
+#: The ``kind`` of a composition entry: a score with no recording, whose
+#: notation artifacts are the whole entry (an imported MusicXML, kern or ABC
+#: file, or a piece opened from the music21 corpus).
+SCORE_KIND = "score"
+#: The MIME type a composition entry reports: its sheet is MusicXML.
+SCORE_MIME_TYPE = "application/vnd.recordare.musicxml+xml"
 
 #: How many failures one bulk import reports back. The list is for a human
 #: reading a progress panel, not a log; a folder of 200,000 files with a bad
@@ -810,6 +821,8 @@ def _record_from_metadata(
     kind = str(meta.get("kind") or "audio")
     if kind in ("video", "image"):
         return _media_record_from_metadata(entry_dir, meta, api_prefix, kind)
+    if kind == SCORE_KIND:
+        return _score_record_from_metadata(entry_dir, meta, api_prefix)
 
     audio_file = _resolve_audio_file(entry_dir, meta)
 
@@ -970,6 +983,58 @@ def _media_record_from_metadata(
     )
 
 
+def _score_record_from_metadata(
+    entry_dir: Path,
+    meta: dict[str, Any],
+    api_prefix: str,
+) -> LibraryRecord:
+    """Build a LibraryRecord for a composition entry (kind='score').
+
+    A composition is a score with no recording: its notation artifacts (under
+    ``notation/``) are the entry, so ``metadata.json`` alone makes it one and
+    the record carries no audio URL. ``api_prefix`` is unused and kept so the
+    three record builders share one signature.
+    """
+    del api_prefix
+    timestamp = meta.get("timestamp")
+    if not timestamp:
+        saved_at = meta.get("saved_at")
+        if isinstance(saved_at, (int, float)):
+            timestamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(saved_at)) + "Z"
+        else:
+            timestamp = ""
+    source = str(meta.get("source") or "import")
+    model = str(meta.get("model") or SCORE_KIND)
+    return LibraryRecord(
+        id=entry_dir.name,
+        title=str(meta.get("title") or meta.get("filename") or "Score"),
+        prompt=str(meta.get("prompt") or ""),
+        negative_prompt="",
+        model=model,
+        duration=float(meta.get("duration") or 0.0),
+        steps=0,
+        cfg=0.0,
+        seed=0,
+        audio_url="",
+        audio_filename="",
+        mime_type=str(meta.get("mime_type") or SCORE_MIME_TYPE),
+        file_size_bytes=0,
+        timestamp=timestamp,
+        favorite=bool(meta.get("favorite", False)),
+        rating=meta.get("rating")
+        if meta.get("rating") in ("like", "dislike")
+        else None,
+        tags=list(meta.get("tags") or []),
+        notes=str(meta.get("notes") or ""),
+        source=source,
+        chimera_sources=[],
+        lyrics=str(meta.get("lyrics") or ""),
+        spectrogram_paths={},
+        kind=SCORE_KIND,
+        **_provider_wire(meta, source=source, model=model),
+    )
+
+
 def _int_or_none(v: Any) -> Optional[int]:
     try:
         return int(v)
@@ -1020,7 +1085,14 @@ def _record_from_db_row(
             unresolved[entry_id] = slug
     meta = _flatten_suno_meta(meta)
     is_media = kind in ("video", "image")
-    if is_media:
+    if kind == SCORE_KIND:
+        # A composition: its notation artifacts are the entry, and there is no
+        # audio or media stream for a URL to point at.
+        media_url = None
+        audio_url = ""
+        thumb_url = None
+        cover_url = None
+    elif is_media:
         media_url: Optional[str] = _media_url_for(api_prefix, entry_id)
         audio_url = media_url
         thumb_url = (
@@ -1374,16 +1446,24 @@ class LibraryStore:
     representation.
 
     On init we open the DB, run schema migrations, and — if the DB is
-    empty but filesystem entries exist — auto-``reindex()`` so the query
-    layer is immediately useful without a manual step. Setting
-    ``db_path=False`` disables the DB entirely (only for unit tests that
-    pre-date the DB; the default tests run with the DB in tmp_path)."""
+    empty but filesystem entries exist, or a previous read of them was cut
+    short — read every ``metadata.json`` into it (:meth:`read_disk_into_db`)
+    so the query layer is immediately useful without a manual step. The
+    backend constructs the store on a thread of its own
+    (``router.start_opening``), so neither the upgrade nor this read holds its
+    startup; ``progress`` is what the LIBRARY tab's progress bar reads
+    meanwhile. Setting ``db_path=False`` disables the DB entirely (only for
+    unit tests that pre-date the DB; the default tests run with the DB in
+    tmp_path)."""
 
     def __init__(
         self,
         root: Path,
         api_prefix: str = "/api/library",
         db_path: Optional[Path] | bool = None,
+        *,
+        build_search_in_background: bool = False,
+        progress: Optional[LibraryProgress] = None,
     ) -> None:
         self.root = root
         self.api_prefix = api_prefix
@@ -1395,20 +1475,29 @@ class LibraryStore:
             resolved_db_path = (
                 db_path if isinstance(db_path, Path) else self.root / "library.db"
             )
-            self.db = LibraryDB(resolved_db_path)
-            # Auto-reindex on a fresh DB so the query layer is hot. This runs
-            # any time the DB is empty -- first boot, but also a lost,
+            self.db = LibraryDB(
+                resolved_db_path,
+                build_search_in_background=build_search_in_background,
+                progress=progress,
+            )
+            # Read the disk into a fresh DB so the query layer is hot. This
+            # runs any time the DB is empty -- first boot, but also a lost,
             # deleted, or rebuilt DB file next to a library that already has
-            # 200,000 entries on disk. With no stored rows every entry looks
-            # "new", so this must never enqueue analysis: that would queue
-            # the entire library the instant the app opens, not just what
-            # actually changed. reindex()'s own default is now False for
-            # exactly this reason (a bare call must never enqueue); passed
-            # explicitly here anyway so this call stays correct even if that
-            # default ever changes. A user wanting analysis on a manual
-            # reindex opts in via POST /reindex?analyze=true.
-            if self.db.count_entries() == 0:
-                self.reindex(enqueue_analysis=False)
+            # 200,000 entries on disk -- and whenever the flag says a read
+            # like that was cut short.
+            try:
+                if (
+                    self.db.get_flag(DISK_READ_PENDING_KEY) is not None
+                    or self.db.count_entries() == 0
+                ):
+                    self.read_disk_into_db()
+            except BaseException:
+                # Nobody gets this store, so nobody else would close its
+                # database: its connection, and a search index build it
+                # started, would outlive the failed open, one more for every
+                # retry. The flag keeps a cut-short read resumable.
+                self.db.close()
+                raise
 
         #: Entry ids whose missing cover art has already been looked for, so a
         #: track that simply has none costs one tag read per process rather
@@ -1465,7 +1554,10 @@ class LibraryStore:
     # ---- Read ---------------------------------------------------------------
 
     def _iter_disk_entries(
-        self, kinds: Optional[Iterable[str]] = None
+        self,
+        kinds: Optional[Iterable[str]] = None,
+        *,
+        progress: Optional[LibraryProgress] = None,
     ) -> Iterator[tuple[LibraryRecord, dict[str, Any], Path]]:
         """Walk the filesystem yielding ``(record, metadata, entry_dir)``.
 
@@ -1473,13 +1565,23 @@ class LibraryStore:
         metadata alongside the record is what lets :meth:`reindex` read each
         ``metadata.json`` ONCE -- it used to walk with ``list_entries`` and
         then read every file a second time to get the same dict back.
+
+        ``progress`` gets a ``read`` task counted in top-level folders -- the
+        one number known before the walk starts -- with every entry found
+        counted alongside as an item.
         """
         if not self.root.is_dir():
             return
         kind_set = set(kinds) if kinds is not None else None
-        for child in sorted(self.root.iterdir()):
-            if not child.is_dir():
-                continue
+        # Folders only: library.db and its -wal/-shm sit beside them.
+        folders = [child for child in sorted(self.root.iterdir()) if child.is_dir()]
+        if progress is not None:
+            progress.begin("read", len(folders))
+        for child in folders:
+            if progress is not None:
+                # Counted as the folder is reached: a generator stops where
+                # its consumer stops, so a count after the yield would lag.
+                progress.advance("read", 1)
             # Generate flow has been writing data/generations/<job_id>/<index>/
             # i.e. nested two levels. Walk down one if we see no metadata.json
             # at the top.
@@ -1487,6 +1589,8 @@ class LibraryStore:
             if direct_meta is not None:
                 record = _record_from_metadata(child, direct_meta, self.api_prefix)
                 if record is not None and (kind_set is None or record.kind in kind_set):
+                    if progress is not None:
+                        progress.advance("read", items=1)
                     yield record, direct_meta, child
                 continue
             for inner in sorted(child.iterdir()):
@@ -1511,9 +1615,14 @@ class LibraryStore:
                         record.cover_url = _cover_url_if_present(
                             inner, self.api_prefix, entry_id
                         )
+                elif record.kind == SCORE_KIND:
+                    # A composition has no audio or media stream to point at.
+                    record.audio_url = ""
                 else:
                     record.media_url = _media_url_for(self.api_prefix, entry_id)
                     record.audio_url = record.media_url
+                if progress is not None:
+                    progress.advance("read", items=1)
                 yield record, meta, inner
 
     def list_entries(
@@ -1640,6 +1749,9 @@ class LibraryStore:
             record.audio_url = record.media_url
             if record.thumb_url:
                 record.thumb_url = _thumb_url_for(self.api_prefix, entry_id)
+        elif record.kind == SCORE_KIND:
+            # A composition has no recording: no audio URL to re-stamp.
+            record.audio_url = ""
         else:
             record.audio_url = _audio_url_for(self.api_prefix, entry_id)
             if record.cover_url:
@@ -2054,31 +2166,34 @@ class LibraryStore:
             targets.append((entry_id, entry_dir))
 
         size = max(1, int(batch))
-        for start in range(0, len(targets), size):
-            chunk = targets[start : start + size]
-            if self.db is not None:
-                # One transaction, one revision bump, for this whole chunk.
-                self.db.delete_entries_bulk(
-                    [entry_id for entry_id, _ in chunk], batch=len(chunk)
-                )
-            for entry_id, entry_dir in chunk:
-                if entry_dir is None:
+        # One WAL checkpoint for the whole request, not one per batch.
+        deferred = self.db.checkpoint_once() if self.db is not None else nullcontext()
+        with deferred:
+            for start in range(0, len(targets), size):
+                chunk = targets[start : start + size]
+                if self.db is not None:
+                    # One transaction, one revision bump, for this whole chunk.
+                    self.db.delete_entries_bulk(
+                        [entry_id for entry_id, _ in chunk], batch=len(chunk)
+                    )
+                for entry_id, entry_dir in chunk:
+                    if entry_dir is None:
+                        result.deleted += 1
+                        continue
+                    try:
+                        shutil.rmtree(entry_dir)
+                    except OSError as e:
+                        log.warning(
+                            "library.store: deleted row %r but failed to remove %s: %s",
+                            entry_id,
+                            entry_dir,
+                            e,
+                        )
+                        result.failed.append(
+                            {"id": entry_id, "error": f"could not remove folder: {e}"}
+                        )
+                        continue
                     result.deleted += 1
-                    continue
-                try:
-                    shutil.rmtree(entry_dir)
-                except OSError as e:
-                    log.warning(
-                        "library.store: deleted row %r but failed to remove %s: %s",
-                        entry_id,
-                        entry_dir,
-                        e,
-                    )
-                    result.failed.append(
-                        {"id": entry_id, "error": f"could not remove folder: {e}"}
-                    )
-                    continue
-                result.deleted += 1
         return result
 
     def import_blob(
@@ -2357,7 +2472,7 @@ class LibraryStore:
             if not root.is_dir():
                 job.finish("failed", error=f"not a folder: {job.folder}")
                 return job
-            walk = root.rglob("*") if job.recursive else root.iterdir()
+            walk = walk_files(root) if job.recursive else root.iterdir()
             files = sorted(
                 (p for p in walk if p.is_file() and p.suffix.lower() in AUDIO_EXTS),
                 key=lambda p: str(p).lower(),
@@ -2451,6 +2566,52 @@ class LibraryStore:
         assert record is not None, "freshly imported media must resolve"
         self._sync_record_to_db(record, record_meta)
         return record
+
+    def create_score_entry(
+        self,
+        *,
+        title: str,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> tuple[LibraryRecord, Path]:
+        """Create an empty composition entry (kind='score') and return its
+        record and directory.
+
+        The caller writes the score's files under ``<dir>/notation/`` and
+        registers them as notation artifacts. ``metadata`` is merged into
+        ``metadata.json`` (the notation identity keys ``notation_artist`` /
+        ``notation_title`` among them); ``id``, ``kind``, ``saved_at`` and
+        ``timestamp`` are the store's own. No analysis, stems, lyrics or MIDI
+        job is queued: a composition has no audio for any of them to read.
+        """
+        entry_id = uuid.uuid4().hex
+        entry_dir = self.root / entry_id
+        entry_dir.mkdir(parents=True, exist_ok=True)
+        record_meta: dict[str, Any] = {
+            "title": title or "Score",
+            "prompt": "",
+            "negative_prompt": "",
+            "model": SCORE_KIND,
+            "mime_type": SCORE_MIME_TYPE,
+            "duration": 0.0,
+            "favorite": False,
+            "rating": None,
+            "tags": [],
+            "notes": "",
+            "source": "import",
+            **dict(metadata or {}),
+            "id": entry_id,
+            "kind": SCORE_KIND,
+            "saved_at": time.time(),
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        # New entry id: nothing else can be mid-write on this file. Locked
+        # anyway, so that EVERY metadata.json write in this module happens
+        # under the lock.
+        with self._meta_lock:
+            _write_metadata(entry_dir, record_meta)
+        record = _score_record_from_metadata(entry_dir, record_meta, self.api_prefix)
+        self._sync_record_to_db(record, record_meta)
+        return record, entry_dir
 
     # ---- Cover art ----------------------------------------------------------
 
@@ -2549,6 +2710,7 @@ class LibraryStore:
         enqueue_analysis: bool = False,
         max_enqueue: Optional[int] = MAX_REINDEX_ANALYSIS_ENQUEUE,
         report: Optional[dict[str, Any]] = None,
+        progress: Optional[LibraryProgress] = None,
     ) -> int:
         """Walk the filesystem and upsert every entry into the DB.
         Returns the number of entries indexed. Idempotent.
@@ -2588,6 +2750,9 @@ class LibraryStore:
         (``POST /api/library/reindex``) can report what happened without
         changing this method's ``int`` return value, which existing callers
         rely on.
+
+        ``progress``, when given, gets the walk's ``read`` task (see
+        :meth:`_iter_disk_entries`); the caller finishes it.
         """
         if self.db is None:
             return 0
@@ -2613,7 +2778,7 @@ class LibraryStore:
             self.db.upsert_entries_bulk(payloads, batch=len(payloads))
             payloads = []
 
-        for record, meta, _entry_dir in self._iter_disk_entries():
+        for record, meta, _entry_dir in self._iter_disk_entries(progress=progress):
             payloads.append(_db_payload(record, meta))
             edges.extend(_chimera_edges(record.id, meta))
             count += 1
@@ -2638,6 +2803,34 @@ class LibraryStore:
             report["changed"] = changed_count
             report["enqueued"] = enqueued
             report["analysis_skipped"] = skipped
+        return count
+
+    def read_disk_into_db(self) -> int:
+        """Read every ``metadata.json`` into the DB: what a first start, or a
+        start beside a lost ``library.db``, needs before the list shows
+        anything. Returns the number of entries read.
+
+        :data:`~.db.DISK_READ_PENDING_KEY` is written before the walk and
+        removed after its last batch, so a read cut short by a close, a crash
+        or a kill runs again on the next start; every batch it did commit is
+        kept and simply upserted again. Without the flag the next start saw a
+        non-empty database and never read the rest.
+
+        With no stored rows every entry looks "new", so this never enqueues
+        analysis: that would queue the entire library the instant the app
+        opens, not just what actually changed. A user wanting analysis on a
+        manual reindex opts in via POST /reindex?analyze=true.
+        """
+        if self.db is None:
+            return 0
+        progress = self.db.progress
+        self.db.set_flag(DISK_READ_PENDING_KEY, str(time.time()))
+        try:
+            count = self.reindex(enqueue_analysis=False, progress=progress)
+        finally:
+            progress.finish("read")
+        self.db.set_flag(DISK_READ_PENDING_KEY, None)
+        log.info("library.store: read %d entries from disk into the database", count)
         return count
 
     # ---- Helpers ------------------------------------------------------------
@@ -2676,7 +2869,8 @@ def _maybe_enqueue_analysis(
     count real enqueues, not attempts skipped by the settings gate, a
     missing audio file, or a queue failure.
     """
-    if store.db is None:
+    db = store.db
+    if db is None:
         return False
     try:
         from backend.core.background_workers import get_background_queue
@@ -2704,6 +2898,16 @@ def _maybe_enqueue_analysis(
 
         from backend.modules.analysis.engine import analyze_and_persist
 
+        # The job waits for an idle moment, and the library can be closed or
+        # replaced meanwhile (a library folder change, a retried open). Its
+        # entry belongs to the database it was queued for; that one is gone.
+        if db.closed:
+            log.info(
+                "library.store: analysis for %s skipped: its library was closed",
+                entry_id,
+            )
+            return
+
         # Off the loop, like every other job here. The queue's consumer awaits
         # job.fn directly, so a coroutine that does its CPU work inline stalls
         # the whole event loop — not just analysis, every request behind it.
@@ -2712,7 +2916,7 @@ def _maybe_enqueue_analysis(
         # when ANALYSIS_VERSION changes.
         await asyncio.to_thread(
             analyze_and_persist,
-            store.db,  # type: ignore[arg-type]  # checked above
+            db,
             entry_id,
             audio_path,
             metadata_path=metadata_path,

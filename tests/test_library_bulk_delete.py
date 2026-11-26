@@ -31,6 +31,9 @@ from fastapi.testclient import TestClient
 from backend.modules.library import router as library_router_module
 from backend.modules.library.db import EntryFilters, LibraryDB
 from backend.modules.library.store import LibraryStore
+from tests.test_library_search_parity import (
+    _assert_search_index_intact as check_search_index,
+)
 
 #: The ticket's budget for 50,000 ids.
 DELETE_BUDGET_S = 30.0
@@ -126,9 +129,9 @@ def test_search_no_longer_finds_a_bulk_deleted_entry(tmp_path: Path):
     found = db.list_entries_page(EntryFilters(q="harbor"), limit=10)
     assert [r["id"] for r in found] == ["keep"]
     assert db.count_entries_filtered(EntryFilters(q="dark")) == 0
-    # A contentless fts5 index only reports a bad delete through corruption, so
-    # ask it directly.
-    db._conn.execute("INSERT INTO entries_fts(entries_fts) VALUES('integrity-check')")
+    # An fts5 index only reports a bad delete through corruption, so ask it
+    # directly, against its content view as well as internally.
+    check_search_index(db)
 
 
 def test_relations_referencing_a_deleted_entry_go_too(tmp_path: Path):
@@ -167,6 +170,30 @@ def test_existing_entry_ids_reports_only_the_rows_that_are_there(tmp_path: Path)
 # ---------------------------------------------------------------------------
 # store.delete_entries_bulk -- the safety rules
 # ---------------------------------------------------------------------------
+
+
+def test_a_bulk_delete_of_many_batches_checkpoints_the_wal_once(
+    store: LibraryStore,
+):
+    """The store hands the DB one batch at a time. Each batch commits on its
+    own, but the WAL is copied back into the database file once, after the
+    last one -- not once per batch, which was half the cost of a large
+    delete."""
+    for i in range(7):
+        _managed_entry(store, f"c{i}", title=f"Cobalt {i}")
+    statements: list[str] = []
+    store.db._conn.set_trace_callback(statements.append)
+    try:
+        result = store.delete_entries_bulk([f"c{i}" for i in range(7)], batch=3)
+    finally:
+        store.db._conn.set_trace_callback(None)
+    assert result.deleted == 7
+    checkpoints = [s for s in statements if "wal_checkpoint" in s]
+    assert checkpoints == ["PRAGMA wal_checkpoint(PASSIVE)"]
+    # Automatic checkpoints are back on afterwards.
+    assert store.db._conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] > 0
+    assert store.db.count_entries_filtered(EntryFilters(q="cobalt")) == 0
+    check_search_index(store.db)
 
 
 def test_bulk_delete_removes_the_folder_and_the_row(store: LibraryStore):
@@ -301,7 +328,9 @@ def client_with_root(tmp_path: Path, monkeypatch) -> TestClient:
     monkeypatch.setenv("theDAW_GENERATIONS_DIR", str(tmp_path / "root"))
     app = FastAPI()
     app.include_router(library_router_module.router, prefix="/api/library")
-    return TestClient(app)
+    # This machine's own UI: the route answers only a loopback peer or the
+    # desktop shell's launch token (see the LAN test below).
+    return TestClient(app, client=("127.0.0.1", 51000))
 
 
 def _seed_via_client(client: TestClient, n: int, **meta) -> LibraryStore:
@@ -309,6 +338,36 @@ def _seed_via_client(client: TestClient, n: int, **meta) -> LibraryStore:
     for i in range(n):
         _managed_entry(store, f"e{i:03d}", **meta)
     return store
+
+
+def test_a_lan_caller_cannot_bulk_delete(client_with_root, monkeypatch):
+    """A script on the LAN sends no browser headers, so nothing header-based
+    tells it from the UI; the TCP peer does. Neither form deletes a row, and
+    the desktop shell's launch token is the one thing that passes from there."""
+    from backend.lib import launch_token
+
+    monkeypatch.delenv(launch_token.ENV_VAR, raising=False)
+    store = _seed_via_client(client_with_root, 3)
+    lan = TestClient(client_with_root.app, client=("10.20.30.40", 51000))
+
+    by_ids = lan.post("/api/library/entries/bulk-delete", json={"ids": ["e000"]})
+    assert by_ids.status_code == 403
+    by_filter = lan.post(
+        "/api/library/entries/bulk-delete",
+        json={"filter": {}, "all": True, "confirm_total": 3},
+    )
+    assert by_filter.status_code == 403
+    remaining = library_router_module._entry_filters("all", None, None, None)
+    assert store.db.count_entries_filtered(remaining) == 3
+
+    monkeypatch.setenv(launch_token.ENV_VAR, "s3cret-launch")
+    shell = lan.post(
+        "/api/library/entries/bulk-delete",
+        json={"ids": ["e000"]},
+        headers={launch_token.HEADER: "s3cret-launch"},
+    )
+    assert shell.status_code == 200
+    assert shell.json()["deleted"] == 1
 
 
 def test_bulk_delete_by_ids_answers_the_frozen_shape(client_with_root):

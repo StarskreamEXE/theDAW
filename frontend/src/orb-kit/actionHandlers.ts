@@ -6,12 +6,14 @@ import { useOnboardingStore } from '../onboarding/onboardingStore';
 import { useAppUiStore } from '../state/appUiStore';
 import { useEditorStore } from '../state/editorStore';
 import { summarizeEditor } from './appContext';
-import { useSetlistStore } from '../state/setlistStore';
-import { useDjAutomix } from '../state/djAutomixStore';
+import { isBundledSetId, isPendingBundledRow, useSetlistStore } from '../state/setlistStore';
+import { readyActiveSetForAutomix, useDjAutomix } from '../state/djAutomixStore';
 import { logInfo } from '../state/logStore';
 import * as editorTools from '../state/editorTools';
 import type { ToolResult } from '../state/editorTools';
 import * as editorToolBridge from './editorToolBridge';
+import { composerTool } from './composerTools';
+import { TEMPO_BPM_MAX, TEMPO_BPM_MIN } from '../lib/tempoMap';
 
 export interface AssistantActionPayload {
     type: string;
@@ -39,8 +41,11 @@ interface ActionFailure {
 type ActionOutcome = string | ActionFailure;
 
 /** What a branch answers with. The editor tools re-render audio or call the
- *  backend, so their outcome only exists once that work is done; everything in
- *  the switch below still answers synchronously and must keep doing so. */
+ *  backend, so their outcome only exists once that work is done. So do the DJ
+ *  actions that register a bundled set with the backend (`dj_load_set` on a
+ *  set nobody has opened, `dj_automix` on), which answer once the register
+ *  has landed. Everything else in the switch below answers synchronously and
+ *  must keep doing so. */
 type ActionBranch = ActionOutcome | Promise<ActionOutcome>;
 
 const fail = (message: string): ActionFailure => ({ failed: true, message });
@@ -285,7 +290,7 @@ async function stretchClipTool(payload: Record<string, unknown>): Promise<ToolRe
 
 const EDITOR_TOOLS: Record<string, EditorToolRun> = {
     // -- notes ---------------------------------------------------------------
-    editor_quantize_clip: (p) => facade.quantizeClip(pick(p, [...CLIP, 'grid', 'strength', 'swing', 'quantize_ends'])),
+    editor_quantize_clip: (p) => facade.quantizeClip(pick(p, [...CLIP, 'grid', 'strength', 'swing', 'quantize_ends', 'groove', 'groove_strength'])),
     editor_get_notes: (p) => facade.getNotes(pick(p, CLIP)),
     editor_set_notes: (p) => facade.setNotes(pick(p, [...CLIP, 'notes'])),
     editor_nudge_notes: (p) => facade.nudgeNotes(pick(p, [...CLIP, 'steps', 'ms', 'ticks', 'bpm'])),
@@ -299,11 +304,23 @@ const EDITOR_TOOLS: Record<string, EditorToolRun> = {
         ),
     editor_set_clip_instrument: (p) => facade.setClipInstrument(pick(p, [...CLIP, 'program'])),
 
+    // -- roll parts ----------------------------------------------------------
+    editor_create_midi_clip: (p) =>
+        facade.createMidiClip(pick(p, ['track_id', 'track_name', 'program', 'percussion', 'start_bar', 'start_sec', 'bars', 'label'])),
+    editor_list_roll_parts: () => facade.listRollParts(),
+    editor_get_roll_part: (p) => facade.getRollPart(pick(p, [...CLIP, 'from_bar', 'to_bar'])),
+    editor_set_roll_part: (p) =>
+        facade.setRollPart(
+            pick(p, [...CLIP, 'notes', 'lanes', 'meter_map', 'pickup_steps', 'bars', 'total_steps', 'program']),
+        ),
+
     // -- tempo and time ------------------------------------------------------
     editor_set_clip_source_bpm: (p) => facade.setClipSourceBpm(pick(p, [...CLIP, 'bpm'])),
     editor_stretch_clip: stretchClipTool,
     editor_detect_tempo: (p) => editorToolBridge.detectTempo(pick(p, CLIP)),
     editor_set_time_signature: (p) => facade.setTimeSignature(pick(p, ['num', 'den', 'time_signature'])),
+    editor_set_meter_map: (p) => facade.setMeterMap(pick(p, ['meter_map', 'tempo_map', 'adopt_clip_id'])),
+    editor_get_meter_map: (p) => facade.getMeterMap(pick(p, ['from_bar', 'to_bar'])),
     editor_nudge_clip: (p) => facade.nudgeClip(pick(p, [...CLIP, 'delta_sec', 'beats', 'bars'])),
 
     // -- transport -----------------------------------------------------------
@@ -331,6 +348,8 @@ const EDITOR_TOOLS: Record<string, EditorToolRun> = {
     editor_reverse_clip: (p) => facade.reverseClip(pick(p, CLIP)),
     editor_normalize_clip: (p) => facade.normalizeClip(pick(p, [...CLIP, 'peak_db'])),
     editor_bounce_clip: (p) => facade.bounceClip(pick(p, [...CLIP, 'flatten'])),
+    // The arrangement's notes as one MIDI file; the save seam and the voice seam stay out of reach of a payload.
+    editor_export_midi: (p) => facade.exportMidi(pick(p, ['track_ids', 'clip_ids', 'start_sec', 'end_sec', 'name'])),
 
     // -- selection and grid --------------------------------------------------
     editor_select_clips: (p) => facade.selectClips(pick(p, ['clip_ids'])),
@@ -346,10 +365,19 @@ const EDITOR_TOOLS: Record<string, EditorToolRun> = {
     // plain field write lets two tracks both claim it), and the only one that
     // knows freezing is UI-only.
     editor_set_track: (p) =>
-        facade.setTrack(pick(p, [...TRACK, 'name', 'volume', 'pan', 'mute', 'solo', 'armed', 'frozen', 'instrument_program'])),
+        facade.setTrack(pick(p, [...TRACK, 'name', 'volume', 'pan', 'mute', 'solo', 'armed', 'frozen', 'instrument_program', 'drums'])),
     editor_reorder_tracks: (p) => facade.reorderTracks(pick(p, ['track_ids'])),
     editor_duplicate_track: (p) => facade.duplicateTrack(pick(p, TRACK)),
     editor_freeze_track: (p) => facade.freezeTrack(pick(p, TRACK)),
+    // The Symphony orchestra template: sixteen section tracks, their buses and the hall send.
+    editor_add_symphony_template: (p) => facade.createSymphonyTemplate(pick(p, ['seating'])),
+    // A track's VST3 instrument slot: a scanned instrument in, on or off, or out.
+    editor_set_track_instrument: (p) => facade.setTrackInstrument(pick(p, [...TRACK, 'plugin', 'enabled', 'remove'])),
+
+    // -- sound banks and tuning ----------------------------------------------
+    editor_list_sound_banks: () => facade.listSoundBanks(),
+    editor_load_sound_bank: (p) => facade.loadSoundBank(pick(p, ['path'])),
+    editor_set_tuning: (p) => facade.setTuning(pick(p, ['reference_hz', 'temperament', 'root'])),
 
     // -- analysis (backend DSP) ----------------------------------------------
     editor_analyze_clip: (p) => editorToolBridge.analyzeClip(pick(p, CLIP)),
@@ -658,7 +686,10 @@ function runtheDAWAction(action: AssistantActionPayload): ActionBranch {
 
         case 'editor_set_bpm': {
             const bpm = Number(payload?.bpm);
-            if (!Number.isFinite(bpm) || bpm < 20 || bpm > 400) return fail('editor_set_bpm: pass bpm in 20..400');
+            // The app's tempo range (lib/tempoMap): EDIT's setBpm holds 20-300, so a 350 said "BPM set to 350" and set 300.
+            if (!Number.isFinite(bpm) || bpm < TEMPO_BPM_MIN || bpm > TEMPO_BPM_MAX) {
+                return fail(`editor_set_bpm: pass bpm in ${TEMPO_BPM_MIN}..${TEMPO_BPM_MAX}`);
+            }
             useEditorStore.getState().setBpm(bpm);
             return `BPM set to ${bpm}`;
         }
@@ -710,15 +741,43 @@ function runtheDAWAction(action: AssistantActionPayload): ActionBranch {
             if (!match) return fail(`No setlist named "${name}". Known sets: ${Object.values(sl.setlists).map((s) => s.name).join(', ') || 'none'}`);
             sl.setActive(match.id);
             useAppUiStore.getState().setCenterTab('dj');
-            return `Active set is now "${match.name}" (${match.entries.length} tracks). Say dj_automix on to run it.`;
+            const loaded = `Active set is now "${match.name}" (${match.entries.length} tracks).`;
+            // Loading a set is opening it. A bundled set nobody has opened
+            // lists its tracks with no library ids, and nothing registered
+            // them on this path, so the next dj_automix found nothing to
+            // sequence. Register now, as a click on its row does. The set is
+            // active either way, so a failed register is still a change made.
+            if (!isBundledSetId(match.id) || !match.entries.some(isPendingBundledRow)) {
+                return `${loaded} Say dj_automix on to run it.`;
+            }
+            return sl.registerBundled(match.id).then((registered) =>
+                registered === null
+                    ? `${loaded} Its tracks could not be registered (see the log); dj_automix on will try again.`
+                    : `${loaded} Say dj_automix on to run it.`,
+            );
         }
 
         case 'dj_automix': {
             const on = booleanValue(action.payload, ['on', 'enabled'], true);
             if (on) {
-                useAppUiStore.getState().setCenterTab('dj');
-                useDjAutomix.getState().requestStart();
-                return 'Automix start requested — the DJ tab will run the active set.';
+                // The active set has to be something automix can sequence
+                // BEFORE the request goes out: a bundled set registers here.
+                // This used to answer "requested" and leave the DJ tab to stop
+                // at once on an unregistered set, which the model never heard
+                // about. `continue`: a deck that is playing keeps playing.
+                return readyActiveSetForAutomix().then((ready) => {
+                    // A register that ran wrote library entries and patched
+                    // the set's ids, so the app DID change even though automix
+                    // did not start; fail() would tell the model otherwise.
+                    // dj_load_set answers the same case the same way.
+                    if (!ready.ok && ready.registered) {
+                        return `Registered the tracks of "${ready.name}", but automix did not start: ${ready.message}`;
+                    }
+                    if (!ready.ok) return fail(`Automix not started: ${ready.message}`);
+                    useAppUiStore.getState().setCenterTab('dj');
+                    useDjAutomix.getState().requestStart('continue');
+                    return `Automix start requested — the DJ tab will run "${ready.name}" (${ready.playable} playable tracks).`;
+                });
             }
             useDjAutomix.getState().requestStop();
             return 'Automix stop requested.';
@@ -774,7 +833,9 @@ function runtheDAWAction(action: AssistantActionPayload): ActionBranch {
             // a `case` above keeps it — the two sets are disjoint, and letting
             // the switch win means adding a table entry can never silently
             // change the behaviour of a tool that already shipped.
-            const run = EDITOR_TOOLS[type];
+            // Then the composer and score tools (orb-kit/composerTools), which
+            // answer the same way: a sentence, or the reason nothing changed.
+            const run = EDITOR_TOOLS[type] ?? composerTool(type);
             if (!run) return fail(`Unknown action: ${type}`);
             return runEditorTool(type, run, payload ?? {});
         }
@@ -792,8 +853,9 @@ const settle = (outcome: ActionOutcome): AssistantActionResult =>
  * its own "Executed action: X" instead. `ok:false` means the app is UNCHANGED,
  * which is the one thing the message alone cannot be relied on to convey.
  *
- * Answers synchronously for everything in the switch; only the editor tool
- * table (audio re-renders, backend DSP) hands back a promise.
+ * Answers synchronously for everything in the switch but the DJ actions that
+ * register a bundled set with the backend; those and the editor tool table
+ * (audio re-renders, backend DSP) hand back a promise.
  */
 export function handletheDAWActionResult(
     action: AssistantActionPayload,

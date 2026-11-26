@@ -12,20 +12,23 @@ import { dawImportAudioUrl } from '../../lib/dawImportClient';
 import { pairingHeader } from '../../lib/pairing';
 import { SurfacePlayKey } from '../ui/SurfacePlayKey';
 import type { DawClip, DawProject, DawTrack } from '../../lib/dawImportClient';
-import { performScenes, performSceneCount, performTracks } from '../../lib/performModel';
+import { performChainEntries, performScenes, performSceneCount, performTracks } from '../../lib/performModel';
+import { createPerformTransport, type PerformTransport } from '../../lib/performTransport';
 import { beatClock, type ClockGrid } from '../../lib/beatClock';
 import { createLaunchQueue, launchSlotId, type LaunchAction, type LaunchTicket } from '../../lib/launchQueue';
 import { dueAt, nextFollow, type FollowAction, type FollowKind } from '../../lib/followAction';
 import { ContextMenu, useContextMenu, type ContextMenuItem } from '../ui/ContextMenu';
 import { getEngineCtx, getMasterGain } from '../../state/playerStore';
 import { renderNotesToBlob, type RenderNote } from '../../lib/midiSynth';
+import { sessionCellSpan, sessionCellVoice, sessionMidiRender } from '../../lib/sessionCellSpan';
+import { getActiveSynthVoice, getGlobalVoice, useSoundfontStore } from '../../lib/soundfontEngine';
+import type { ClipVoice } from '../../lib/clipProgram';
 import { subscribeToMidi } from '../../state/midiBus';
 import { subscribeSwayValue } from '../../state/swayBus';
 import { enableMidi } from '../../state/midiTriggerStore';
 import { usePerformRoutingStore, ctrlMatches } from '../../state/performRouting';
-import { registerPerformChainPush } from '../../state/performRailStore';
+import { registerPerformChainPush, registerPerformChainSync } from '../../state/performRailStore';
 import { logError } from '../../state/logStore';
-import { dawDeviceToChainEntry } from '../../lib/dawEffectMap';
 import { ccModFxRoute } from './ccModFxRouteModel';
 import { pushLiveParam } from '../../lib/vstLive/liveParamSink';
 import {
@@ -248,11 +251,19 @@ const dbToVolume = (db: number): number => {
 const isPlayableClip = (clip: DawClip): boolean =>
   !!clip.file_path || !!(clip.midi_notes && clip.midi_notes.length);
 
-/** Cache key: the audio URL for audio clips, or a stable MIDI key otherwise. */
-const clipCacheKey = (clip: DawClip): string =>
+/** A MIDI cell's voice as a cache-key part. With no program the cell renders
+ *  through the picker's built-in voice, so that voice is the part. */
+const voiceKey = (voice: ClipVoice): string =>
+  voice.program === undefined
+    ? `builtin:${getActiveSynthVoice() ?? 'basic'}`
+    : `${voice.percussion ? 'kit' : 'program'}:${voice.program}:${voice.bank ?? 0}`;
+
+/** Cache key: the audio URL for audio clips; for a MIDI clip its cell and the
+ *  voice it renders with, so a cell rendered on one voice is never played on another. */
+const clipCacheKey = (clip: DawClip, track: DawTrack | undefined): string =>
   clip.file_path
     ? dawImportAudioUrl(clip.file_path)
-    : `midi:${clip.track_index ?? '?'}:${clip.scene_index ?? clip.slot_index ?? '?'}:${clip.name}`;
+    : `midi:${clip.track_index ?? '?'}:${clip.scene_index ?? clip.slot_index ?? '?'}:${clip.name}:${voiceKey(sessionCellVoice(clip, track, getGlobalVoice()))}`;
 
 /** DAW MIDI-note dicts -> synth RenderNote[] (start/duration in seconds). */
 const notesFromDawClip = (clip: DawClip): RenderNote[] => {
@@ -359,20 +370,13 @@ const startClipPlayer = (
     source.playbackRate.value = projectTempo / clip.source_tempo;
   }
 
-  // The clip is a WINDOW onto its sample: start at the trim point and run for
-  // the clip's own length, not the file's.
-  const maxOffset = Math.max(0, buffer.duration - 0.01);
-  const offset = Math.min(Math.max(0, clip.offset_into_source ?? 0), maxOffset);
-  const span = Math.max(0, (clip.end_time ?? 0) - (clip.start_time ?? 0));
-  const available = Math.max(0, buffer.duration - offset);
-  const duration = span > 0.02 ? Math.min(span, available) : available;
-
-  // Loop when Live says so. `loop_on == null` means the set didn't say, so treat
-  // it as a one-shot rather than looping material never meant to repeat.
-  if (clip.loop_on) {
+  // The clip is a WINDOW onto its sample, looped when Live says so; a one-shot
+  // MIDI cell rings out past it (lib/sessionCellSpan).
+  const { offset, duration, passSec, loopEnd } = sessionCellSpan(clip, buffer.duration, clip.file_path ? [] : notesFromDawClip(clip));
+  if (loopEnd !== null) {
     source.loop = true;
     source.loopStart = offset;
-    source.loopEnd = Math.min(buffer.duration, offset + (duration || available));
+    source.loopEnd = loopEnd;
   }
 
   // Mute/solo are honoured here for the first time: a track muted in Live came
@@ -402,9 +406,9 @@ const startClipPlayer = (
     trackIndex: opts.trackIndex,
     mixIndex: opts.mixIndex,
     sceneIndex: opts.sceneIndex,
-    // `duration` is a span of the SOURCE; a warped clip plays it at
+    // `passSec` is a span of the SOURCE; a warped clip plays it at
     // `playbackRate`, so one pass takes that many fewer (or more) wall seconds.
-    lengthSec: Math.max(0, duration || available) / (source.playbackRate.value || 1),
+    lengthSec: Math.max(0, passSec) / (source.playbackRate.value || 1),
   };
 };
 
@@ -504,6 +508,13 @@ export const DawSessionGrid: React.FC<DawSessionGridProps> = ({ project, fill = 
   const meterNum = project.time_signature?.[0] ?? 4;
   const meterDen = project.time_signature?.[1] ?? 4;
   const clockClaimRef = React.useRef<string | null>(null);
+  /** The transport the column plugins follow (lib/performTransport): it starts
+   *  with the first clip that starts and stops with Stop. Made on first use. */
+  const transportRef = React.useRef<PerformTransport | null>(null);
+  const performTransport = React.useCallback(
+    (): PerformTransport => (transportRef.current ??= createPerformTransport()),
+    [],
+  );
   const claimClock = React.useCallback(() => {
     const key = `${project.tempo || 120}:${meterNum}/${meterDen}`;
     if (clockClaimRef.current === key) return;
@@ -524,6 +535,17 @@ export const DawSessionGrid: React.FC<DawSessionGridProps> = ({ project, fill = 
   }, []);
 
   const tracks = React.useMemo(() => performTracks(project), [project]);
+  /** Each clip's column, whose program, bank and drum channel a MIDI cell renders with. */
+  const trackOfClip = React.useMemo(() => {
+    const map = new Map<DawClip, DawTrack>();
+    for (const track of tracks) for (const clip of track.clips) map.set(clip, track);
+    return map;
+  }, [tracks]);
+  /** The instrument picker, which a MIDI cell with no program of its own renders
+   *  with: a change re-renders those cells before they are launched again. */
+  const pickerKey = useSoundfontStore(
+    (s) => `${s.useSoundfont}:${s.activeProgram}:${s.activeBankId}:${s.activeBank}:${s.activeSynthVoice ?? ''}`,
+  );
 
   React.useEffect(() => {
     setTrackLevels(Array.from({ length: tracks.length }, () => 0));
@@ -619,9 +641,7 @@ export const DawSessionGrid: React.FC<DawSessionGridProps> = ({ project, fill = 
       // registry's key, and `perform-<track>-<device>` is stable across chain
       // rebuilds (and is already what the controller mappings address), so one
       // host process survives launches instead of respawning per rebuild.
-      const entries: ChainEntry[] = (track.devices ?? [])
-        .filter((d) => !d.is_instrument && !d.is_rack)
-        .map((d, i) => dawDeviceToChainEntry(d, `perform-${mixIndex}-${i}`));
+      const entries: ChainEntry[] = performChainEntries(track, mixIndex);
       try {
         handle = buildEffectChain(context, input, output, entries);
       } catch (e) {
@@ -647,6 +667,20 @@ export const DawSessionGrid: React.FC<DawSessionGridProps> = ({ project, fill = 
 
   React.useEffect(() => disposeTrackChains, [disposeTrackChains]);
 
+  /** The values moved on a running chain entry (a rail control, a controller
+   *  route), by entry id. A re-wire hands every kept instance its entry's
+   *  params again, so without these an effect put in a slot would send every
+   *  other effect on the column back to the values the set was loaded with. */
+  const liveParamsRef = React.useRef<Map<string, Record<string, number>>>(new Map());
+
+  const pushEntryParams = React.useCallback(
+    (handle: ChainHandle | null, entryId: string, params: Record<string, number>) => {
+      liveParamsRef.current.set(entryId, { ...liveParamsRef.current.get(entryId), ...params });
+      handle?.updateParams(entryId, params);
+    },
+    [],
+  );
+
   // The right rail's PARAMS tab edits device params through this bridge —
   // same entry ids the CC routes drive, same lazily-built live chains.
   React.useEffect(() => {
@@ -654,9 +688,40 @@ export const DawSessionGrid: React.FC<DawSessionGridProps> = ({ project, fill = 
       const track = tracksRef.current[trackIndex];
       if (!track) return;
       const chain = ensureTrackChain(trackIndex, track);
-      chain.handle?.updateParams(`perform-${trackIndex}-${deviceIndex}`, params);
+      pushEntryParams(chain.handle, `perform-${trackIndex}-${deviceIndex}`, params);
     });
     return () => registerPerformChainPush(null);
+  }, [ensureTrackChain, pushEntryParams]);
+
+  // A slot filled or bypassed from the rail: the column's chain is re-wired to
+  // the track's device list as it now stands. Entry ids are positions, and a
+  // picked device goes on the end, so every instance already running is kept.
+  React.useEffect(() => {
+    registerPerformChainSync((trackIndex) => {
+      const track = tracksRef.current[trackIndex];
+      if (!track) return;
+      const chain = ensureTrackChain(trackIndex, track);
+      const entries = performChainEntries(track, trackIndex).map((e) => {
+        const moved = liveParamsRef.current.get(e.id);
+        return moved ? { ...e, params: { ...e.params, ...moved } } : e;
+      });
+      try {
+        if (chain.handle) {
+          chain.handle.rebuild(entries);
+        } else {
+          // The first build failed and left a straight wire; build again from
+          // the list as it is now.
+          try { chain.input.disconnect(); } catch { /* nothing wired */ }
+          chain.handle = buildEffectChain(getEngineCtx(), chain.input, chain.output, entries);
+        }
+      } catch (e) {
+        logError('perform', `Track FX chain failed for "${track.name}": ${e instanceof Error ? e.message : String(e)}`);
+        if (!chain.handle) {
+          try { chain.input.connect(chain.output); } catch { /* already wired */ }
+        }
+      }
+    });
+    return () => registerPerformChainSync(null);
   }, [ensureTrackChain]);
 
   /** Stopping the transport is the one unquantized command: it clears every
@@ -678,6 +743,9 @@ export const DawSessionGrid: React.FC<DawSessionGridProps> = ({ project, fill = 
     setActiveScene(null);
     setTrackScenes({});
     stopMeters();
+    // The column plugins hear the stop too, so a gate or a synced delay stops
+    // following a grid that is no longer playing.
+    transportRef.current?.stop();
   }, [launchQueue, stopMeters, stopPump]);
 
   /** Queue one column's next intent, replacing whatever it was waiting on. */
@@ -793,7 +861,8 @@ export const DawSessionGrid: React.FC<DawSessionGridProps> = ({ project, fill = 
   );
 
   const getClipBuffer = React.useCallback((clip: DawClip): Promise<AudioBuffer> => {
-    const key = clipCacheKey(clip);
+    const track = trackOfClip.get(clip);
+    const key = clipCacheKey(clip, track);
     const cached = bufferCacheRef.current.get(key);
     if (cached) return cached;
     const task = (async () => {
@@ -803,10 +872,13 @@ export const DawSessionGrid: React.FC<DawSessionGridProps> = ({ project, fill = 
         if (!response.ok) throw new Error(`clip fetch ${response.status}`);
         return context.decodeAudioData(await response.arrayBuffer());
       }
-      // MIDI clip: render its notes to audio so session cells still play.
+      // MIDI clip: render its notes to audio so session cells still play, to
+      // the end of the cell's window and ringing out, on its own column's
+      // program, bank and drum channel (lib/sessionCellSpan).
       const notes = notesFromDawClip(clip);
       if (notes.length === 0) throw new Error('clip has no audio or notes');
-      const rendered = await renderNotesToBlob(notes, { tailSec: 0.2 });
+      const request = sessionMidiRender(clip, track, notes, getGlobalVoice());
+      const rendered = await renderNotesToBlob(request.notes, request.options);
       return context.decodeAudioData(await rendered.blob.arrayBuffer());
     })();
     bufferCacheRef.current.set(key, task);
@@ -817,9 +889,12 @@ export const DawSessionGrid: React.FC<DawSessionGridProps> = ({ project, fill = 
       () => { bufferCacheRef.current.delete(key); },
     );
     return task;
-  }, []);
+  }, [trackOfClip]);
 
   React.useEffect(() => {
+    // Re-run on a picker change: a new picker voice is a new key for every MIDI
+    // cell that follows the picker, rendered here ahead of its next launch.
+    void pickerKey;
     let cancelled = false;
     const seen = new Set<string>();
     // Warm only clips the grid can actually LAUNCH. This iterated every clip on
@@ -830,7 +905,7 @@ export const DawSessionGrid: React.FC<DawSessionGridProps> = ({ project, fill = 
     // getClipBuffer memoises, so a cell outside this set costs one decode on use.
     const clips = Array.from(clipLookup.values()).filter((clip) => {
       if (!isPlayableClip(clip)) return false;
-      const key = clipCacheKey(clip);
+      const key = clipCacheKey(clip, trackOfClip.get(clip));
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
@@ -842,7 +917,7 @@ export const DawSessionGrid: React.FC<DawSessionGridProps> = ({ project, fill = 
     };
     if (clips.length > 0) void warm();
     return () => { cancelled = true; };
-  }, [getClipBuffer, clipLookup]);
+  }, [getClipBuffer, clipLookup, trackOfClip, pickerKey]);
 
   const tickMeters = React.useCallback(() => {
     const players = playersRef.current;
@@ -1085,6 +1160,9 @@ export const DawSessionGrid: React.FC<DawSessionGridProps> = ({ project, fill = 
           ),
         });
         playersRef.current = [...playersRef.current, player];
+        // The first clip after a stop starts the transport every column plugin
+        // follows: playing, the clock's position and its tempo.
+        performTransport().play();
         setTrackScenes((prev) => ({ ...prev, [mixIndex]: sceneIndex }));
         if (origin === 'scene') setActiveScene(sceneIndex);
         startedAtRef.current ??= performance.now();
@@ -1114,7 +1192,7 @@ export const DawSessionGrid: React.FC<DawSessionGridProps> = ({ project, fill = 
         ensurePump();
       };
 
-      const ready = bufferReadyRef.current.get(clipCacheKey(entry.clip));
+      const ready = bufferReadyRef.current.get(clipCacheKey(entry.clip, entry.track));
       if (ready) {
         start(ready, Math.max(ticket.at, context.currentTime));
         return;
@@ -1130,7 +1208,7 @@ export const DawSessionGrid: React.FC<DawSessionGridProps> = ({ project, fill = 
         })
         .catch(() => { /* logged by the press that queued it */ });
     },
-    [displayTrack, ensurePump, ensureTrackChain, getClipBuffer, project.tempo, tickMeters],
+    [displayTrack, ensurePump, ensureTrackChain, getClipBuffer, performTransport, project.tempo, tickMeters],
   );
 
   /* --- Follow actions on the pump -------------------------------------------
@@ -1222,11 +1300,11 @@ export const DawSessionGrid: React.FC<DawSessionGridProps> = ({ project, fill = 
         // The plugin gets the value at about 60 Hz; the store gets ONE write
         // at gesture end, so undo has one step per knob sweep either way.
         if (
-          pushLiveParam(entryId, paramKey, normalized, (v) => chain.handle?.updateParams(entryId, { [paramKey]: v }))
+          pushLiveParam(entryId, paramKey, normalized, (v) => pushEntryParams(chain.handle, entryId, { [paramKey]: v }))
         ) {
           return;
         }
-        chain.handle?.updateParams(entryId, { [paramKey]: scaled });
+        pushEntryParams(chain.handle, entryId, { [paramKey]: scaled });
         return;
       }
       const cur = mixRef.current.get(cm.trackIndex) ?? { vol: 1, mute: false };
@@ -1235,7 +1313,7 @@ export const DawSessionGrid: React.FC<DawSessionGridProps> = ({ project, fill = 
       mixRef.current.set(cm.trackIndex, cur);
       applyMixToTrack(cm.trackIndex);
     };
-  }, [applyMixToTrack, ensureTrackChain]);
+  }, [applyMixToTrack, ensureTrackChain, pushEntryParams]);
 
   React.useEffect(() => {
     const unsub = subscribeSwayValue((dim, value) => {

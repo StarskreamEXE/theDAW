@@ -102,6 +102,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--in", dest="in_path")
     parser.add_argument("--out", dest="out_path")
     parser.add_argument("--params-json")
+    parser.add_argument("--midi-events")
+    parser.add_argument("--automation-json")
     parser.add_argument("--tail-seconds")
     parser.add_argument("--host-name")
     parser.add_argument("--iid-log", action="store_true")
@@ -139,7 +141,18 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    return True
+    return not _is_zombie(pid)
+
+
+def _is_zombie(pid: int) -> bool:
+    """A parent that exited and was not reaped still answers signal 0 on
+    Linux; it runs nothing, so it counts as gone. (This script runs on its
+    own, so it reads /proc itself.)"""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            return f.read().rpartition(b")")[2].split()[0] == b"Z"
+    except (OSError, IndexError):
+        return False
 
 
 def _read_state(path: str | None) -> bytes:
@@ -272,6 +285,17 @@ def _render(args: argparse.Namespace) -> int:
         warnings.append(f"echo: plugin-name={args.plugin_name}")
         warnings.append(f"echo: block-size={args.block_size}")
         warnings.append(f"echo: tail-seconds={args.tail_seconds}")
+        if args.midi_events:
+            lines = Path(args.midi_events).read_text(encoding="ascii").splitlines()
+            warnings.append(f"echo: midi-events={len(lines)}")
+            warnings.extend(f"echo: midi {line}" for line in lines[:8])
+        if args.automation_json:
+            curves = json.loads(Path(args.automation_json).read_text(encoding="utf-8"))
+            warnings.append(f"echo: automated-params={len(curves)}")
+            warnings.extend(
+                f"echo: automation {json.dumps(curve, separators=(',', ':'))}"
+                for curve in curves[:4]
+            )
 
     try:
         Path(args.out_path).write_bytes(payload)
@@ -313,6 +337,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.selftest:
         _emit({"ev": "selftest", "ok": True})
         return 0
+
+    # The class names the plugin file holds: a --plugin-name outside them
+    # fails the way the real host does.
+    classes = [
+        c for c in os.environ.get("FAKE_VST_HOST_CLASS_NAMES", "").split(",") if c
+    ]
+    if (
+        classes
+        and args.plugin_name
+        and args.plugin_name.casefold() not in {c.casefold() for c in classes}
+    ):
+        _log(
+            f"startup failed (exit 4): no plugin named '{args.plugin_name}' in "
+            f"{args.plugin} (it contains: {', '.join(classes)})"
+        )
+        return 4
 
     forced_exit = _int_env("FAKE_VST_HOST_EXIT_CODE")
     if forced_exit:

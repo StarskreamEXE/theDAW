@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict';
 import { parseMidi } from './midi.ts';
 import { SMF_PPQ, notesToRollSmf, notesToSmf, rollMeterToSmfEvents } from './midiWrite.ts';
-import { midiFileToRoll } from './rollMidi.ts';
+import { midiFileTempoMap, midiFileToRoll } from './rollMidi.ts';
 import { PPQ, migrateNotes, noteTick, noteTicks, type PianoNote } from '../state/pianoRollStore.ts';
 
 const BPM = 120;
@@ -86,6 +86,36 @@ const SEC_PER_TICK = 60 / BPM / PPQ;
   ));
   assert.equal(parsed.ppq, SMF_PPQ);
   assert.deepEqual(parsed.timeSignatures?.map((s) => [s.tick, s.num, s.den]), [[0, 7, 8]]);
+}
+
+// The .mid export reopens at the roll's tempo: 90 BPM (666667 us, 89.999955
+// from FF 51 alone) and 97.3 carry the roll's tempo map text and read back as
+// typed; 120 BPM (500000 us) needs no text. A 7/8 still lands on its tick.
+for (const bpm of [90, 97.3, 120]) {
+  const file = parseMidi(notesToRollSmf(
+    [{ midi: 60, startSec: 0, durationSec: 0.5, velocity: 100 }],
+    { meterMap: [{ bar: 0, meter: { num: 7, den: 8, groups: [3, 2, 2] } }], pickupSteps: 0, bpm },
+  ));
+  assert.deepEqual(midiFileTempoMap(file).map((e) => [e.beat, e.bpm]), [[0, bpm]], `${bpm} BPM reopens as ${bpm}`);
+  assert.equal(file.dawTempoMap === undefined, bpm === 120, `${bpm} BPM ${bpm === 120 ? 'needs no' : 'writes the'} tempo text`);
+  assert.deepEqual(file.timeSignatures?.map((s) => [s.tick, s.num, s.den, (s.groups ?? []).join('+')]), [[0, 7, 8, '3+2+2']]);
+}
+
+// A bank past 0 is selected (CC 0) just before the program change on every
+// channel the file uses, so the render plays that bank's preset; bank 0 writes
+// the bytes it always wrote.
+{
+  const notes = [
+    { midi: 60, startSec: 0, durationSec: 0.5, velocity: 100 },
+    { midi: 64, startSec: 0.5, durationSec: 0.5, velocity: 90, channel: 3 },
+  ];
+  const plain = notesToSmf(notes, 60, 0, [], BPM);
+  assert.deepEqual(notesToSmf(notes, 60, 0, [], BPM, [], { bank: 0 }), plain, 'bank 0 changes no byte');
+  const horn = notesToSmf(notes, 60, 0, [], BPM, [], { bank: 1 });
+  const hex = Buffer.from(horn).toString('hex');
+  assert.ok(hex.includes('00b0000100b3000100c03c00c33c'), `bank select then program on channels 1 and 4 (${hex})`);
+  const parsed = parseMidi(horn);
+  assert.deepEqual(parsed.tracks[0].programs, [{ tick: 0, channel: 0, program: 60, bank: 1 }, { tick: 0, channel: 3, program: 60, bank: 1 }], 'a reader sees the bank with each program');
 }
 
 console.log('midiWrite: ok');

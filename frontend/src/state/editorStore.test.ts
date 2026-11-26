@@ -18,7 +18,9 @@
  * Run: `npx tsx src/state/editorStore.test.ts`
  */
 import assert from 'node:assert/strict';
-import { beginUndoStep, clipSourceSpanSec, freezeSignature, useEditorStore, type AudioClip, type EditorTrack } from './editorStore.ts';
+import { SNAP_DIVISIONS, beginUndoStep, clipSourceSpanSec, freezeSignature, snapDivisionLabel, useEditorStore, type AudioClip, type EditorTrack } from './editorStore.ts';
+/** Bar 1's meter, as the single project meter read before the arrangement held a meter map. */
+const barOneMeter = () => { const m = useEditorStore.getState().meterMap[0].meter; return { num: m.num, den: m.den }; };
 import type { ChainEntry } from './effectChainStore.ts';
 
 const st = () => useEditorStore.getState();
@@ -517,17 +519,17 @@ const seed = () => {
 /* ── time signature: document state, validated ───────────────────────────── */
 {
   seed();
-  assert.deepEqual(useEditorStore.getState().timeSignature, { num: 4, den: 4 }, 'defaults to 4/4');
+  assert.deepEqual(barOneMeter(), { num: 4, den: 4 }, 'defaults to 4/4');
 
   useEditorStore.getState().setTimeSignature(7, 8);
-  assert.deepEqual(useEditorStore.getState().timeSignature, { num: 7, den: 8 });
+  assert.deepEqual(barOneMeter(), { num: 7, den: 8 });
 
   // Nonsense is refused outright rather than clamped into something the caller
   // never asked for — a silently substituted meter would re-bar the whole song.
   for (const [num, den] of [[0, 4], [4, 5], [4, 0], [NaN, 4], [4.5, 4], [33, 4]] as const) {
     useEditorStore.getState().setTimeSignature(num, den);
     assert.deepEqual(
-      useEditorStore.getState().timeSignature,
+      barOneMeter(),
       { num: 7, den: 8 },
       `${num}/${den} should have been refused`,
     );
@@ -535,15 +537,34 @@ const seed = () => {
 
   // It rides undo with the rest of the document.
   useEditorStore.getState().undo();
-  assert.deepEqual(useEditorStore.getState().timeSignature, { num: 4, den: 4 });
+  assert.deepEqual(barOneMeter(), { num: 4, den: 4 });
   useEditorStore.getState().redo();
-  assert.deepEqual(useEditorStore.getState().timeSignature, { num: 7, den: 8 });
+  assert.deepEqual(barOneMeter(), { num: 7, den: 8 });
 
   // A load carries it; a load without one keeps what is set, exactly as bpm does.
   useEditorStore.getState().loadProject({ tracks: [seedTrack('t1')], clips: [], bpm: 90, timeSignature: { num: 3, den: 4 } });
-  assert.deepEqual(useEditorStore.getState().timeSignature, { num: 3, den: 4 });
+  assert.deepEqual(barOneMeter(), { num: 3, den: 4 });
   useEditorStore.getState().loadProject({ tracks: [seedTrack('t1')], clips: [] });
-  assert.deepEqual(useEditorStore.getState().timeSignature, { num: 3, den: 4 });
+  assert.deepEqual(barOneMeter(), { num: 3, den: 4 });
+}
+
+/* ── the project tempo spans the app's 20-300 BPM, fraction kept ─────────── */
+// A slow introduction saved at 24.25 BPM reopens at 24.25, and the toolbar's
+// BPM takes it. Up to cb4f3e20 EDIT clamped to 40-240, so the song reopened
+// at 40 while the roll and the beat clock played it at 24.25.
+{
+  useEditorStore.getState().loadProject({ tracks: [seedTrack('t1')], clips: [], bpm: 24.25 });
+  assert.equal(useEditorStore.getState().bpm, 24.25, 'a slow introduction reopens at its own tempo');
+  useEditorStore.getState().loadProject({ tracks: [seedTrack('t1')], clips: [], bpm: 288 });
+  assert.equal(useEditorStore.getState().bpm, 288);
+  useEditorStore.getState().setBpm(22.5);
+  assert.equal(useEditorStore.getState().bpm, 22.5);
+  useEditorStore.getState().setBpm(1);
+  assert.equal(useEditorStore.getState().bpm, 20, 'held to the 20 BPM floor');
+  useEditorStore.getState().setBpm(900);
+  assert.equal(useEditorStore.getState().bpm, 300, 'held to the 300 BPM ceiling');
+  useEditorStore.getState().setBpm(Number.NaN);
+  assert.equal(useEditorStore.getState().bpm, 300, 'a non-number changes nothing');
 }
 
 /* ── reorderTracks ───────────────────────────────────────────────────────── */
@@ -780,6 +801,17 @@ const label = (id: string) => useEditorStore.getState().clips.find((c) => c.id =
     busIds.add(useEditorStore.getState().addBus(`b${i}`));
   }
   assert.equal(busIds.size, 1000, '1000 synchronous addBus calls produce 1000 distinct ids');
+}
+
+// The EDIT snap menu words every division; none shows a raw id such as 1/16Q.
+{
+  assert.deepEqual(SNAP_DIVISIONS.map(snapDivisionLabel), [
+    'Snap off',
+    'Bar', '1/2', '1/4', '1/8', '1/16', '1/32', '1/64',
+    '1/4 triplet', '1/8 triplet', '1/16 triplet', '1/32 triplet',
+    'Quintuplet 1/16', 'Septuplet 1/16',
+    'Dotted 1/4', 'Dotted 1/8', 'Dotted 1/16',
+  ]);
 }
 
 console.log('editorStore extensions: ok');

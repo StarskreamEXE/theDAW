@@ -22,6 +22,8 @@
 import assert from 'node:assert/strict';
 import { useEditorStore } from './editorStore';
 import type { AudioClip, EditorTrack } from './editorStore';
+/** Bar 1's meter, as the single project meter read before the arrangement held a meter map. */
+const barOneMeter = () => { const m = useEditorStore.getState().meterMap[0].meter; return { num: m.num, den: m.den }; };
 import type { PianoNote } from './pianoRollStore';
 import { registerEditorPlayback, unregisterEditorPlayback } from './editorPlaybackBridge';
 import { getSelectedClips } from './editorSelectionBridge';
@@ -79,11 +81,11 @@ const samplesOf = async (blob: Blob): Promise<Float32Array> =>
 /** A stub for `midiSynth.renderStepNotesToBlob` that records every call. The
  *  first sample encodes the note count so two renders of different note lists
  *  are distinguishable without decoding a synth. */
-interface RenderCall { notes: readonly { note: number; step: number }[]; bpm: number; totalSteps: number; program?: number }
+interface RenderCall { notes: readonly { note: number; step: number }[]; bpm: number; totalSteps: number; program?: number; percussion?: boolean }
 let renderCalls: RenderCall[] = [];
 
 const render: StepNoteRenderer = async (notes, bpm, totalSteps, opts) => {
-  renderCalls.push({ notes: notes.map((n) => ({ note: n.note, step: n.step })), bpm, totalSteps, program: opts?.program });
+  renderCalls.push({ notes: notes.map((n) => ({ note: n.note, step: n.step })), bpm, totalSteps, program: opts?.program, percussion: opts?.percussion });
   const duration = (totalSteps * (60 / bpm)) / 4;
   const frames = Math.max(2, Math.round(duration * SR));
   const data = new Float32Array(frames);
@@ -271,6 +273,49 @@ const settle = () => new Promise((r) => setTimeout(r, 340));
   assert.match(errOf(await tools.quantizeClip({ clip_id: 'bass', grid: '1/4', strength: 3, ...seams }), 'bad strength'), /strength must be between 0 and 1/);
 }
 
+/* ── quantize a roll clip: the roll's own notes and the played list together,
+      with a groove in the clip's meter ─────────────────────────────────────── */
+// Up to afd27bea quantize wrote only the played list (sourcePianoRoll), so a
+// bounced roll clip reopened in the piano roll (which reads sourceRollNotes)
+// showed every note where it was before the quantize.
+{
+  seed();
+  const own: PianoNote[] = [
+    { id: 'a', note: 60, step: 0.3, length: 2, velocity: 100 },
+    { id: 'b', note: 62, step: 2.2, length: 2, velocity: 90 },
+    { id: 'c', note: 64, step: 4.1, length: 2, velocity: 90 },
+    { id: 'd', note: 65, step: 5.8, length: 2, velocity: 90 },
+  ];
+  useEditorStore.getState().updateClip('midi1', {
+    sourceRollNotes: own,
+    sourcePianoRoll: own,
+    sourceLanes: [{ id: 0, name: 'A', cycleSteps: null }],
+    sourceMeterMap: [{ bar: 0, meter: { num: 7, den: 8, groups: [3, 2, 2] } }],
+    sourcePickupSteps: 0,
+    sourceTotalSteps: 14,
+  });
+  okOf(await tools.quantizeClip({ clip_id: 'bass', grid: '1/8', strength: 1, ...seams }), 'quantize roll clip');
+  assert.deepEqual(clipOf('midi1').sourceRollNotes?.map((n) => n.step), [0, 2, 4, 6], "the roll's own notes are quantized");
+  assert.deepEqual(clipOf('midi1').sourcePianoRoll.map((n) => n.step), [0, 2, 4, 6], 'and the played list matches them');
+  const { clipRollLoad } = await import('../lib/rollClip');
+  const { usePianoRollStore } = await import('./pianoRollStore');
+  usePianoRollStore.getState().loadFromClip(...clipRollLoad(clipOf('midi1')));
+  assert.deepEqual(usePianoRollStore.getState().notes.map((n) => n.step).sort((x, y) => x - y), [0, 2, 4, 6], 'EDIT IN PIANO ROLL opens the quantized notes');
+  okOf(tools.undo(), 'undo roll quantize');
+  assert.deepEqual(clipOf('midi1').sourceRollNotes?.map((n) => n.step), [0.3, 2.2, 4.1, 5.8], 'undo brings both lists back');
+
+  // A group swing in 7/8 3+2+2: each group's off-8th lands late, the group starts stay.
+  const res = okOf(await tools.quantizeClip({ clip_id: 'bass', grid: '1/8', groove: 'group8:66', groove_strength: 1, ...seams }), 'groove');
+  assert.match(res.message, /\(swing 0, .+ at 100%\) on "bass"/, `the result names the groove (${res.message})`);
+  const swung = clipOf('midi1').sourceRollNotes?.map((n) => n.step) ?? [];
+  assert.equal(swung[0], 0, 'group 1 starts on the bar line');
+  assert.ok(swung[1] > 2, `the off-8th of group 1 lands late (${swung[1]})`);
+  assert.equal(swung[2], 6 - 2, 'group 2 starts on its line');
+  assert.deepEqual(clipOf('midi1').sourcePianoRoll.map((n) => n.step), swung, 'the played list takes the same groove');
+  assert.match(errOf(await tools.quantizeClip({ clip_id: 'bass', grid: '1/8', groove: 'nope', ...seams }), 'bad groove'), /is not a groove/);
+  assert.match(errOf(await tools.quantizeClip({ clip_id: 'bass', grid: '1/8', groove: 'straight', groove_strength: 2, ...seams }), 'bad groove strength'), /groove_strength must be between 0 and 1/);
+}
+
 /* ── nudge / transpose / velocity / humanize / overlaps / filter ─────────── */
 {
   seed();
@@ -281,6 +326,19 @@ const settle = () => new Promise((r) => setTimeout(r, 340));
   seed();
   okOf(await tools.nudgeNotes({ clip_id: 'bass', ms: 250, ...seams }), 'nudge ms');
   assert.ok(Math.abs(clipOf('midi1').sourcePianoRoll[0].step - 2.3) < 1e-9);
+
+  // A clip with a tempo map moves each note by the ms at its own place: 60 bpm
+  // to beat 1 (step 4), then 240. 250 ms is one step at 60 and four at 240.
+  seed();
+  useEditorStore.getState().updateClip('midi1', { sourceBpm: 60, sourceTempoMap: [{ beat: 0, bpm: 60 }, { beat: 1, bpm: 240 }] });
+  okOf(await tools.nudgeNotes({ clip_id: 'bass', ms: 250, ...seams }), 'nudge ms through a tempo map');
+  const mapped = clipOf('midi1').sourcePianoRoll.map((n) => n.step);
+  [1.3, 8.2, 8.2, 12.1].forEach((want, i) => assert.ok(Math.abs(mapped[i] - want) < 1e-9, `mapped nudge note ${i}: ${mapped[i]} vs ${want}`));
+  // An explicit bpm keeps the one-tempo conversion.
+  seed();
+  useEditorStore.getState().updateClip('midi1', { sourceBpm: 60, sourceTempoMap: [{ beat: 0, bpm: 60 }, { beat: 1, bpm: 240 }] });
+  okOf(await tools.nudgeNotes({ clip_id: 'bass', ms: 250, bpm: 120, ...seams }), 'nudge ms at a named bpm');
+  assert.ok(Math.abs(clipOf('midi1').sourcePianoRoll[1].step - 6.2) < 1e-9);
 
   // `clipNotes.nudgeNotes` THROWS on an ambiguous unit; the tool must turn that
   // into a sentence, not let it escape into the assistant's turn.
@@ -315,6 +373,23 @@ const settle = () => new Promise((r) => setTimeout(r, 340));
   // n1 ran 0.3..8.3 over n3's onset at 4.2; trimming cuts its tail there.
   assert.ok(Math.abs(clipOf('midi1').sourcePianoRoll[0].length - 3.9) < 1e-9);
   assert.match(errOf(await tools.fixOverlaps({ clip_id: 'bass', mode: 'glue', ...seams }), 'bad mode'), /mode must be one of legato, trim, dedupe/);
+
+  // A repeated-note run 0.125 steps apart (128ths), each note held half a step
+  // into the next ones, the way a sustain-pedal take records. TRIM and LEGATO
+  // each end every note where the next begins. Both used to raise any gap under
+  // 0.25 steps to 0.25, so every note still overlapped the next.
+  for (const mode of ['trim', 'legato'] as const) {
+    seed();
+    const run: PianoNote[] = Array.from({ length: 8 }, (_, i) => ({ id: `r${i}`, note: 72, step: i * 0.125, length: 0.5, velocity: 90 }));
+    useEditorStore.setState({ clips: useEditorStore.getState().clips.map((c) => (c.id === 'midi1' ? { ...c, sourcePianoRoll: run } : c)) });
+    okOf(await tools.fixOverlaps({ clip_id: 'bass', mode, ...seams }), `${mode} a fast run`);
+    const out = [...clipOf('midi1').sourcePianoRoll].sort((a, b) => a.step - b.step);
+    for (let i = 0; i < out.length - 1; i += 1) {
+      assert.ok(Math.abs(out[i].length - 0.125) < 1e-9, `${mode}: note ${i} runs into the next onset (got ${out[i].length})`);
+      assert.ok(out[i].step + out[i].length <= out[i + 1].step + 1e-9, `${mode}: note ${i} ends before note ${i + 1} starts`);
+    }
+    assert.equal(out[out.length - 1].length, 0.5, `${mode}: the last note of the run keeps its length`);
+  }
 
   seed();
   const filtered = okOf(await tools.filterNotes({ clip_id: 'bass', min_length_steps: 0.5, min_velocity: 20, ...seams }), 'filter');
@@ -361,10 +436,23 @@ const settle = () => new Promise((r) => setTimeout(r, 340));
   assert.equal(renderCalls.at(-1).program, 11);
   assert.match(errOf(await tools.setClipInstrument({ clip_id: 'bass', program: 200, ...seams }), 'bad program'), /0-127/);
 
+  // The clip's track becomes a drum track (the drum key), then the assistant
+  // edits the clip. The re-bounce renders on the drum channel with the Standard
+  // kit and is stamped as a drum render, so EDIT does not re-render it again.
+  // At 8039b45 the tools rendered it as a melodic part.
+  seed();
+  useEditorStore.getState().updateClip('midi1', { instrumentProgram: undefined });
+  useEditorStore.getState().updateTrack('t1', { isPercussion: true });
+  okOf(await tools.transposeClip({ clip_id: 'bass', semitones: 2, ...seams }), 'transpose on a drum track');
+  assert.equal(renderCalls.at(-1).program, 0, 'the Standard kit');
+  assert.equal(renderCalls.at(-1).percussion, true, 'on the drum channel');
+  assert.equal(clipOf('midi1').renderedProgram, 0);
+  assert.equal(clipOf('midi1').renderedPercussion, true);
+
   seed();
   okOf(tools.setClipSourceBpm({ clip_id: 'loop A', bpm: 95 }), 'source bpm');
   assert.equal(clipOf('aud1').sourceBpm, 95);
-  assert.match(errOf(tools.setClipSourceBpm({ clip_id: 'loop A', bpm: 5 }), 'bad bpm'), /between 40 and 240/);
+  assert.match(errOf(tools.setClipSourceBpm({ clip_id: 'loop A', bpm: 5 }), 'bad bpm'), /between 20 and 300/);
 
   seed();
   const stretched = okOf(await tools.stretchClip({ clip_id: 'bass', target_bpm: 60, ...seams }), 'stretch midi');
@@ -385,9 +473,9 @@ const settle = () => new Promise((r) => setTimeout(r, 340));
 {
   seed();
   okOf(tools.setTimeSignature({ num: 3, den: 4 }), 'meter');
-  assert.deepEqual(useEditorStore.getState().timeSignature, { num: 3, den: 4 });
+  assert.deepEqual(barOneMeter(), { num: 3, den: 4 });
   okOf(tools.setTimeSignature({ time_signature: '7/8' }), 'meter compact');
-  assert.deepEqual(useEditorStore.getState().timeSignature, { num: 7, den: 8 });
+  assert.deepEqual(barOneMeter(), { num: 7, den: 8 });
   assert.match(errOf(tools.setTimeSignature({ num: 4, den: 5 }), 'bad den'), /not a meter the editor can bar out/);
   assert.match(errOf(tools.setTimeSignature({}), 'no args'), /pass num and den/);
 
@@ -421,6 +509,71 @@ const settle = () => new Promise((r) => setTimeout(r, 340));
   assert.equal(useEditorStore.getState().loopStart, 0);
   assert.equal(useEditorStore.getState().loopEnd, 2);
   assert.equal(useEditorStore.getState().loopEnabled, true);
+}
+
+/* ── the arrangement's meter map and tempo map ────────────────────────────── */
+{
+  seed();
+  // 4/4 for two bars at 120, then 7/8 3+2+2 at 60: bar 3 at 4 s, bar 4 at 7.5 s.
+  const set = okOf(tools.setMeterMap({
+    meter_map: [{ bar: 1, num: 4, den: 4 }, { bar: 3, meter: '7/8 3+2+2' }],
+    tempo_map: [{ bar: 1, bpm: 120 }, { bar: 3, bpm: 60 }],
+  }), 'set maps');
+  assert.match(set.message, /4\/4 from bar 1, 7\/8 3\+2\+2 from bar 3; 120 BPM from bar 1, 60 BPM from bar 3/);
+  assert.deepEqual(
+    useEditorStore.getState().meterMap.map((m) => [m.bar, m.meter.num, m.meter.den, m.meter.groups.join('+')]),
+    [[0, 4, 4, ''], [2, 7, 8, '3+2+2']],
+  );
+  assert.deepEqual(useEditorStore.getState().tempoMap.map((e) => [e.beat, e.bpm]), [[0, 120], [8, 60]]);
+  assert.deepEqual((set.data as { tempo_map: unknown[] }).tempo_map, [{ bar: 1, beat: 0, bpm: 120, curve: 'step' }, { bar: 3, beat: 0, bpm: 60, curve: 'step' }]);
+
+  // editor_seek_bar and editor_nudge_clip count the map's bars at the map's tempo.
+  const seek = okOf(tools.seekBar({ bar: 4 }), 'seek bar 4');
+  assert.ok(Math.abs(useEditorStore.getState().playheadSec - 7.5) < 1e-9, `bar 4 at 7.5 s, got ${useEditorStore.getState().playheadSec}`);
+  assert.match(seek.message, /7\/8 3\+2\+2 at 60 bpm/);
+  useEditorStore.getState().updateClip('midi1', { startSec: 1 });
+  okOf(tools.nudgeClip({ clip_id: 'midi1', bars: 2 }), 'nudge 2 bars');
+  assert.ok(Math.abs(clipOf('midi1').startSec - 5.75) < 1e-9, 'halfway through bar 1 to halfway through the 7/8 bar 3');
+  useEditorStore.getState().updateClip('midi1', { startSec: 4 });
+  okOf(tools.nudgeClip({ clip_id: 'midi1', beats: 3 }), 'nudge 3 beats');
+  assert.ok(Math.abs(clipOf('midi1').startSec - 5.5) < 1e-9, 'three 8ths at 60 BPM');
+
+  // A tempo position is a bar and quarter notes into it; ramps and fermatas ride along.
+  okOf(tools.setMeterMap({ tempo_map: [{ bar: 3, beat: 1, bpm: 90, curve: 'linear' }, { bar: 5, bpm: 132 }, { bar: 5, beat: 1, fermata: { beats: 2, stretch: 3 } }] }), 'tempo only');
+  assert.deepEqual(
+    useEditorStore.getState().tempoMap.map((e) => [e.beat, e.bpm, e.fermata ? 'hold' : e.curve]),
+    [[0, 120, 'step'], [9, 90, 'linear'], [15, 132, 'step'], [16, 120, 'hold']],
+    'bar 1 keeps its start tempo; bar 5 starts at beat 15 after a 3.5-quarter 7/8 bar',
+  );
+  // Without a bar-1 entry, bar 1 keeps its meter.
+  okOf(tools.setMeterMap({ meter_map: [{ bar: 9, num: 5, den: 4 }] }), 'meter only');
+  assert.deepEqual(useEditorStore.getState().meterMap.map((m) => [m.bar, m.meter.num, m.meter.den]), [[0, 4, 4], [8, 5, 4]]);
+  // One call is one undo step.
+  useEditorStore.getState().undo();
+  assert.deepEqual(useEditorStore.getState().meterMap.map((m) => m.bar), [0, 2]);
+
+  assert.match(errOf(tools.setMeterMap({}), 'nothing'), /pass meter_map, tempo_map, or adopt_clip_id/);
+  assert.match(errOf(tools.setMeterMap({ meter_map: [{ bar: 0, num: 4, den: 4 }] }), 'bar 0'), /bar >= 1/);
+  assert.match(errOf(tools.setMeterMap({ meter_map: [{ bar: 2, meter: '7/8 3+3' }] }), 'bad groups'), /not a meter/);
+  assert.match(errOf(tools.setMeterMap({ meter_map: [{ bar: 2, num: 7, den: 8, groups: [3, 3] }] }), 'bad groups list'), /not a meter/);
+  assert.match(errOf(tools.setMeterMap({ tempo_map: [{ bar: 2, bpm: 400 }] }), 'bpm'), /20-300/);
+  assert.match(errOf(tools.setMeterMap({ tempo_map: [{ bar: 2, bpm: 90, curve: 'swing' }] }), 'curve'), /"step" \(hold\) or "linear"/);
+  assert.match(errOf(tools.setMeterMap({ adopt_clip_id: 'bass', meter_map: [] }), 'both'), /not both/);
+  assert.match(errOf(tools.setMeterMap({ adopt_clip_id: 'loop A' }), 'audio'), /MIDI|piano/i);
+
+  // adopt_clip_id: the arrangement follows a MIDI clip from its first step.
+  useEditorStore.getState().updateClip('midi1', {
+    startSec: 0,
+    sourceBpm: 96,
+    sourceMeterMap: [{ bar: 0, meter: { num: 5, den: 4, groups: [] } }],
+  });
+  const adopted = okOf(tools.setMeterMap({ adopt_clip_id: 'bass' }), 'adopt');
+  assert.match(adopted.message, /follows "bass"/);
+  assert.deepEqual(useEditorStore.getState().meterMap.map((m) => [m.bar, m.meter.num, m.meter.den]), [[0, 5, 4]]);
+  assert.equal(useEditorStore.getState().bpm, 96);
+  // A load without a meter keeps the session's (as bpm-less loads always have),
+  // so the blocks after this one start from 4/4 again.
+  useEditorStore.getState().setMeterMap([{ bar: 0, meter: { num: 4, den: 4, groups: [] } }]);
 }
 
 /* ── clip geometry: set, trim, duplicate, nudge ──────────────────────────── */
@@ -1009,6 +1162,24 @@ const until = async (cond: () => boolean, what: string) => {
   assert.equal(depth(), 2, 'the delete and the restore are separate steps');
   okOf(tools.undo(), 'undo restore');
   assert.equal(useEditorStore.getState().clips.length, 2, 'undo of the restore lands on the post-delete state');
+}
+
+/* ── a clip the size of a symphony ───────────────────────────────────────── */
+{
+  // The assistant transposes a roll clip of 130,000 notes. commitNotes used to
+  // spread every note into Math.max for the grid length, which throws
+  // "Maximum call stack size exceeded" past about 125,000 arguments, so the
+  // edit failed as a crash.
+  seed();
+  const big: PianoNote[] = Array.from({ length: 130_000 }, (_, i) => ({ id: `b${i}`, note: 48 + (i % 24), step: i * 0.25, length: 1, velocity: 90 }));
+  useEditorStore.getState().updateClip('midi1', { sourcePianoRoll: big });
+  await settle();
+  const r = okOf(await tools.transposeClip({ clip_id: 'bass', semitones: 1, ...seams }), 'transpose a huge clip');
+  assert.match(r.message, /1 semitone/);
+  const after = clipOf('midi1');
+  assert.equal(after.sourcePianoRoll.length, 130_000);
+  assert.equal(after.sourcePianoRoll[0].note, 49);
+  assert.equal(after.sourceTotalSteps, 130_000 * 0.25 - 0.25 + 1, 'the grid runs to the last note end');
 }
 
 /* ── the operations this layer refuses to fake ───────────────────────────── */

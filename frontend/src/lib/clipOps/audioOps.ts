@@ -31,7 +31,13 @@
  */
 import type { AudioClip } from '../../state/editorStore';
 import { encodeWav } from '../wavEncode';
+import { noteEndStep } from '../clipNotes/units';
 import { MAX_BPM, MIN_BPM } from './timeline';
+import type { TempoEvent } from '../tempoMap';
+import type { RollRenderBends } from '../pitchBend';
+import { clipRenderInput } from '../rollClip';
+import type { RollControl } from '../../state/pianoRollStore';
+import { clipArticulationInstrument, type ArticulationInstrument } from '../articulationMap';
 
 /** The app's working rate; also `encodeWav`'s and the editor's. */
 export const DEFAULT_SAMPLE_RATE = 44100;
@@ -284,6 +290,8 @@ export interface StepNote {
   velocity: number;
   step: number;
   length: number;
+  /** The roll lane the note plays in, which a bent lane's curve follows. */
+  lane?: number;
 }
 
 /** The renderer shape. Injected so this module can be exercised without pulling
@@ -292,7 +300,20 @@ export type StepNoteRenderer = (
   notes: StepNote[],
   bpm: number,
   totalSteps: number,
-  opts?: { program?: number },
+  /** `tempoMap`: the clip's own (lib/rollTempo), scaled by the renderer so it starts at `bpm`.
+   *  `bends`: each bending lane's curve (lib/pitchBend rollRenderBends), the notes then carrying their lanes.
+   *  `bank`: the bank select sent before the program (lib/clipProgram clipBank).
+   *  `controls`: the clip's part controller changes on the roll's 960 PPQ clock (lib/rollClip clipRenderInput).
+   *  `articulation`: the instrument the notes' articulations resolve against (lib/articulationRender). */
+  opts?: {
+    program?: number;
+    bank?: number;
+    percussion?: boolean;
+    tempoMap?: readonly TempoEvent[];
+    bends?: RollRenderBends;
+    controls?: readonly RollControl[];
+    articulation?: ArticulationInstrument;
+  },
 ) => Promise<RenderedAudio>;
 
 /**
@@ -302,13 +323,18 @@ export type StepNoteRenderer = (
  * that actually render.
  */
 export const defaultStepNoteRenderer: StepNoteRenderer = async (notes, bpm, totalSteps, opts) => {
-  const { renderStepNotesToBlob } = await import('../midiSynth');
-  return renderStepNotesToBlob(notes, bpm, totalSteps, opts ?? {});
+  // Each note played by its articulation, a preset articulation on a channel of its own (lib/articulationRender).
+  const { renderArticulatedStepNotes } = await import('../articulationRender');
+  return renderArticulatedStepNotes(notes, bpm, totalSteps, opts ?? {});
 };
 
 export interface MidiRenderOptions {
   /** Overrides the clip's own `instrumentProgram`. */
   program?: number;
+  /** The bank select sent before the program (lib/clipProgram clipBank); left out or 0 is the General MIDI set. */
+  bank?: number;
+  /** Render on the General MIDI drum channel, where the program is the kit (a percussion track's clip). */
+  percussion?: boolean;
   /** Tempo to use when the clip has no `sourceBpm` (e.g. the editor's). */
   bpm?: number;
   render?: StepNoteRenderer;
@@ -332,11 +358,29 @@ const tempoOf = (clip: AudioClip, fallback: number | undefined): number => {
   return bpm;
 };
 
+/** The clip's tempo map as a render option, or nothing for a clip at one tempo. */
+const tempoOpt = (clip: AudioClip): { tempoMap?: readonly TempoEvent[] } =>
+  clip.sourceTempoMap?.length ? { tempoMap: clip.sourceTempoMap } : {};
+
 /** The grid length the clip was written on. Falls back to the end of the last
  *  note, floored at one bar of 16ths — the same fallback the editor uses when
  *  it re-renders a MIDI clip after an instrument change. */
 const stepsOf = (clip: AudioClip, notes: StepNote[]): number =>
-  clip.sourceTotalSteps ?? Math.max(16, ...notes.map((n) => n.step + n.length));
+  clip.sourceTotalSteps ?? noteEndStep(notes, 16);
+
+/** The notes a render plays (lib/rollClip clipRenderInput): a clip whose lanes
+ *  bend renders its own notes in their lanes with the bends, so an assistant
+ *  re-render keeps the bends live playback plays; any other clip its notes.
+ *  The part's controllers (its pedal, volume, pan, expression and modulation)
+ *  come with them, so the new audio plays them as the clip's first render did. */
+const renderInputOf = (
+  clip: AudioClip,
+  notes: StepNote[],
+): { notes: StepNote[]; steps: number; bends?: RollRenderBends; controls?: readonly RollControl[] } => {
+  const steps = stepsOf(clip, notes);
+  const input = clipRenderInput(clip, steps);
+  return { notes: input.notes as StepNote[], steps, ...(input.bends ? { bends: input.bends } : {}), ...(input.controls ? { controls: input.controls } : {}) };
+};
 
 /**
  * Render a piano-roll clip's notes to audio at its own tempo — the "bounce"
@@ -350,7 +394,17 @@ export async function bounceMidiClip(
   const notes = notesOf(clip);
   const bpm = tempoOf(clip, opts.bpm);
   const render = opts.render ?? defaultStepNoteRenderer;
-  return render(notes, bpm, stepsOf(clip, notes), { program: opts.program ?? clip.instrumentProgram });
+  const input = renderInputOf(clip, notes);
+  const program = opts.program ?? clip.instrumentProgram;
+  return render(input.notes, bpm, input.steps, {
+    program,
+    ...(opts.bank ? { bank: opts.bank } : {}),
+    percussion: opts.percussion,
+    ...tempoOpt(clip),
+    ...(input.bends && !opts.percussion ? { bends: input.bends } : {}),
+    ...(input.controls ? { controls: input.controls } : {}),
+    articulation: clipArticulationInstrument(clip, program, opts.percussion === true, opts.bank),
+  });
 }
 
 /**
@@ -379,5 +433,17 @@ export async function stretchMidiClip(
     );
   }
   const render = opts.render ?? defaultStepNoteRenderer;
-  return render(notes, bpm, stepsOf(clip, notes), { program: opts.program ?? clip.instrumentProgram });
+  const input = renderInputOf(clip, notes);
+  // The clip's tempo map scales with it: every change keeps its proportion to the new start tempo,
+  // and each controller change stays on its tick.
+  const program = opts.program ?? clip.instrumentProgram;
+  return render(input.notes, bpm, input.steps, {
+    program,
+    ...(opts.bank ? { bank: opts.bank } : {}),
+    percussion: opts.percussion,
+    ...tempoOpt(clip),
+    ...(input.bends && !opts.percussion ? { bends: input.bends } : {}),
+    ...(input.controls ? { controls: input.controls } : {}),
+    articulation: clipArticulationInstrument(clip, program, opts.percussion === true, opts.bank),
+  });
 }

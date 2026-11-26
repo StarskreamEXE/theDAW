@@ -1,9 +1,25 @@
 import { create } from 'zustand';
 import { logError, logInfo, logWarn } from './logStore';
-import type { PianoNote } from './pianoRollStore';
+import { drumKitName } from '../lib/clipProgram';
+import { BUNDLED_BANK_ID } from '../lib/bankRegistry';
+import { gmShortName } from '../lib/gmInstruments';
+import { partController } from '../lib/rollTracks';
+import type { PianoNote, RollPartRef } from './pianoRollStore';
 import type { MeterSegment, PolyLane } from '../lib/meterMap';
 import type { LaneBend } from '../lib/pitchBend';
+import {
+  clipContentOrigin,
+  shiftClipTimelineMarkers,
+  splitClipTimelineMarkers,
+  withClipSectionMarkers,
+  withClipTimelineMarkers,
+  type RollMarker,
+} from '../lib/rollMarkers';
+import { clampTempoBpm, type TempoEvent } from '../lib/tempoMap';
 import { clampClipFades, type FadeCurve } from '../lib/clipFade';
+import { hasMidiNotes, midiRenderSig } from '../lib/midiRender';
+import { showsWholeSource } from '../lib/clipRenderWindow';
+import { clipVoice, type GlobalVoice } from '../lib/clipProgram';
 import {
   compDigest,
   moveBoundary as compMoveBoundary,
@@ -19,13 +35,36 @@ import { MIN_CLIP_SEC } from '../lib/clipDragMath';
 import { moveByOffset, moveIds, sameOrder } from '../lib/timeline/trackOrder';
 import { deleteFolder, folderFlagPatch, moveIntoFolder, moveOutOfFolder, newFolderFromSelection } from '../lib/timeline/folderOps';
 import type { WarpMarker } from '../lib/audioWarp';
+import type { ClipSongTime } from '../lib/clipSongTime';
 import type { ChainEntry, VstNode, VstStateHost } from './effectChainStore';
+import type { Vst3SwitchMode } from '../lib/articulationMap';
 import { rackEffectDefaults } from '../lib/rackEffects';
 import {
   holdsAfterRelease, modeAfterStop, recordsWhileHeld, sampleCurve, upsertAutomationPoint,
   writeSpan, writesUntouched, type AutomationMode,
 } from '../lib/automationModes';
 import { validTimeSignature } from '../lib/timeSignatureIO';
+import {
+  adoptClipTimeMaps as adoptClipTimeMapsPure,
+  describeClipTime,
+  editDefaultMeterMap,
+  editDefaultTempoMap,
+  editGridStepSec,
+  editSnapSec,
+  editStartBpm,
+  sameMeterMap,
+  sameTempoMap,
+  sanitizeEditMeterMap,
+  sanitizeEditTempoMap,
+  withStartBpm,
+  withTempoEvent,
+  withTempoEventMoved,
+  withoutTempoEvent,
+  type EditGrid,
+  type EditTempoEventKind,
+} from '../lib/editTimeMap';
+import { removeChangeAt as meterMapRemoveChangeAt, sanitizeMeter, setMeterAt as meterMapSetMeterAt } from '../lib/meterMap';
+import type { Meter } from '../lib/colony';
 import {
   MASTER_ID,
   addBus as graphAddBus,
@@ -65,14 +104,16 @@ export type { ClipTake, CompRegion } from '../lib/clipComp';
 
 export type ToolMode = 'move' | 'cut' | 'split';
 
-/** Grid divisions for snapping. Straight notes, plus triplet (T) and dotted (D)
+/** Grid divisions for snapping. Straight notes, plus triplet (T), quintuplet
+ *  (Q: five in a beat), septuplet (S: seven in a beat) and dotted (D)
  *  variants. The four original values ('off' | '1/4' | '1/8' | '1/16') are all
  *  still members, so projects and prefs saved before the grid was widened keep
  *  resolving to the same step. */
 export type SnapDivision =
   | 'off'
-  | '1/1' | '1/2' | '1/4' | '1/8' | '1/16' | '1/32'
-  | '1/4T' | '1/8T' | '1/16T'
+  | '1/1' | '1/2' | '1/4' | '1/8' | '1/16' | '1/32' | '1/64'
+  | '1/4T' | '1/8T' | '1/16T' | '1/32T'
+  | '1/16Q' | '1/16S'
   | '1/4D' | '1/8D' | '1/16D';
 
 /** Grid step for each division, in beats (a beat = one 1/4 note). Triplets are
@@ -85,30 +126,102 @@ const SNAP_BEATS: Record<Exclude<SnapDivision, 'off'>, number> = {
   '1/8': 0.5,
   '1/16': 0.25,
   '1/32': 0.125,
+  '1/64': 0.0625,
   '1/4T': 2 / 3,
   '1/8T': 1 / 3,
   '1/16T': 1 / 6,
+  '1/32T': 1 / 12,
+  '1/16Q': 1 / 5,
+  '1/16S': 1 / 7,
   '1/4D': 1.5,
   '1/8D': 0.75,
   '1/16D': 0.375,
 };
 
-/** Ordered for the toolbar picker: straight, then triplets, then dotted. */
+/** Ordered for the toolbar picker: straight, then triplets, quintuplets and septuplets, then dotted. */
 export const SNAP_DIVISIONS: SnapDivision[] = [
   'off',
-  '1/1', '1/2', '1/4', '1/8', '1/16', '1/32',
-  '1/4T', '1/8T', '1/16T',
+  '1/1', '1/2', '1/4', '1/8', '1/16', '1/32', '1/64',
+  '1/4T', '1/8T', '1/16T', '1/32T',
+  '1/16Q', '1/16S',
   '1/4D', '1/8D', '1/16D',
 ];
 
-/** The grid step in seconds, or null when snapping is off (or the stored value
- *  is not a division we know — e.g. a hand-edited project file). */
+/** A division as the EDIT snap menu words it: "Snap off", "Bar", "1/8 triplet",
+ *  "Quintuplet 1/16", "Dotted 1/8", or the plain fraction. */
+export const snapDivisionLabel = (d: SnapDivision): string => {
+  if (d === 'off') return 'Snap off';
+  if (d === '1/1') return 'Bar';
+  const base = d.replace(/[TQSD]$/, '');
+  switch (d.slice(-1)) {
+    case 'T': return `${base} triplet`;
+    case 'Q': return `Quintuplet ${base}`;
+    case 'S': return `Septuplet ${base}`;
+    case 'D': return `Dotted ${base}`;
+    default: return d;
+  }
+};
+
+/** The grid step in seconds at ONE tempo, or null when snapping is off (or the
+ *  stored value is not a division we know — e.g. a hand-edited project file).
+ *  '1/1' here is four quarters; the arrangement's own grid is `snapGrid` over
+ *  its tempo and meter maps, where '1/1' is a bar of whatever meter holds. */
 export const snapStepSec = (snap: SnapDivision, bpm: number): number | null => {
   if (snap === 'off') return null;
   const beats = SNAP_BEATS[snap];
   if (!beats) return null;
   return (60 / bpm) * beats;
 };
+
+/** A snap division as an arrangement grid (lib/editTimeMap): 'bar' for '1/1'
+ *  (a bar of the meter that holds there), else its spacing in 16th steps; 0 is off. */
+export const snapGrid = (snap: SnapDivision): EditGrid => {
+  if (snap === '1/1') return 'bar';
+  const beats = snap === 'off' ? 0 : SNAP_BEATS[snap];
+  return beats ? beats * 4 : 0;
+};
+
+/** One grid division in seconds where `sec` sits, under the arrangement's maps;
+ *  null when snapping is off. What a keyboard nudge moves a clip by. */
+export const snapStepSecAt = (
+  s: Pick<EditorStoreState, 'snap' | 'tempoMap' | 'meterMap'>,
+  sec: number,
+): number | null => editGridStepSec({ tempoMap: s.tempoMap, meterMap: s.meterMap }, sec, snapGrid(s.snap));
+
+/** The map and the `bpm` it starts at, written together so the two can never disagree. */
+const tempoSlice = (tempoMap: TempoEvent[]): { tempoMap: TempoEvent[]; bpm: number } => ({ tempoMap, bpm: editStartBpm(tempoMap) });
+
+/**
+ * The tempo and meter a loaded project brings. A tempo map wins; a bare `bpm`
+ * (every file saved before tempo maps) is a one-tempo map; neither keeps only
+ * the session's start tempo, as one event. A meter map wins; a single
+ * `timeSignature` is a one-meter map; neither (or an unusable one) keeps only
+ * the session's bar-1 meter, as one segment.
+ *
+ * "Neither" is New Project (Shell: `loadProject({ tracks: [], clips: [] })`).
+ * Its markers and automation lanes are cleared with the tracks, so the maps
+ * are cut back to where they start: the tempo changes and meter changes of the
+ * project being replaced belong to that project's bars, which are gone. The
+ * start tempo and bar 1's meter carry over, as `bpm` and the time signature
+ * did before the arrangement had maps.
+ */
+function loadedTimeMaps(
+  cur: Pick<EditorStoreState, 'tempoMap' | 'meterMap'>,
+  p: { bpm?: number; timeSignature?: TimeSignature; meterMap?: readonly MeterSegment[]; tempoMap?: readonly TempoEvent[] },
+): { tempoMap: TempoEvent[]; bpm: number; meterMap: MeterSegment[] } {
+  const bpmOk = typeof p.bpm === 'number' && Number.isFinite(p.bpm) && p.bpm > 0;
+  const tempoMap = p.tempoMap && p.tempoMap.length
+    ? sanitizeEditTempoMap(p.tempoMap, bpmOk ? (p.bpm as number) : editStartBpm(cur.tempoMap))
+    : editDefaultTempoMap(clampTempoBpm(bpmOk ? (p.bpm as number) : editStartBpm(cur.tempoMap)));
+  const legacy = p.timeSignature ? validTimeSignature(p.timeSignature.num, p.timeSignature.den) : null;
+  const barOne = sanitizeEditMeterMap(cur.meterMap)[0]?.meter ?? editDefaultMeterMap()[0].meter;
+  const meterMap = p.meterMap && p.meterMap.length
+    ? sanitizeEditMeterMap(p.meterMap)
+    : legacy
+      ? [{ bar: 0, meter: { num: legacy.num, den: legacy.den, groups: [] } }]
+      : [{ bar: 0, meter: { num: barOne.num, den: barOne.den, groups: [...barOne.groups] } }];
+  return { ...tempoSlice(tempoMap), meterMap };
+}
 
 export type ClipSourceKind = 'audio' | 'piano-roll';
 
@@ -133,8 +246,27 @@ export interface AudioClip {
   id: string;
   trackId: string;
   label: string;
-  /** Source audio Blob (the bytes we play / decode peaks from). */
-  audioBlob: Blob;
+  /** Source audio Blob (the bytes we play / decode peaks from). Every audio
+   *  clip has one. On a piano-roll clip it is an optional cached render of the
+   *  notes (lib/midiRender): absent, the clip plays live on EDIT's synths and
+   *  is rendered when an export, a freeze or an audio edit needs its audio
+   *  (state/midiRenderQueue). Read it through `hasClipAudio` where a clip may
+   *  be a MIDI clip. */
+  audioBlob?: Blob;
+  /** Piano-roll clips: what the cached render in `audioBlob` was made from
+   *  (lib/midiRender midiRenderSig), so a note or tempo edit that did not
+   *  render marks the cache stale. Absent on renders made before it existed,
+   *  which are trusted for their notes. lib/midiRender STALE_RENDER_SIG marks a
+   *  render saved out of date, so it reopens stale. */
+  renderSig?: string;
+  /** Piano-roll clips: the render in `audioBlob` was made because the clip
+   *  could not play live (no instrument, or past the last live channel), not
+   *  because anyone asked to keep it. EDIT drops it once the clip plays live
+   *  (state/midiRenderQueue dropAutoRender), so a part that gets an instrument
+   *  stops re-rendering after every edit. Absent on a render kept on purpose
+   *  (Keep rendered audio, an audio edit) and on every render saved before the
+   *  field existed. New audio, or none, that does not name it clears it. */
+  renderAuto?: boolean;
   mimeType: string;
   /** Total length of the source audio in seconds. */
   sourceDuration: number;
@@ -149,6 +281,12 @@ export interface AudioClip {
   peaks?: Float32Array;
   /** Optional reference back to a Library entry id, if dropped from the library. */
   libraryEntryId?: string;
+  /** Audio from a library song or one of its stems: the song whose analysis
+   *  times this audio and where the audio sits in the song's time
+   *  (lib/clipSongTime). SYNC reads the song's tempo and beats through it and
+   *  "Use song tempo" lines the arrangement's bars up with the song's
+   *  downbeats. New audio that does not name it drops it (`clipWithUpdates`). */
+  songTime?: ClipSongTime;
   /** How this clip was produced — informs "Edit in Piano Roll" availability. */
   sourceKind?: ClipSourceKind;
   /** When sourceKind === 'piano-roll', the note list that produced the audio, as it
@@ -175,15 +313,50 @@ export interface AudioClip {
   /** When sourceKind === 'piano-roll', each lane's pitch bend at render time (lib/pitchBend).
    *  Absent on clips bounced before the roll had pitch bend, or with none. */
   sourceBends?: LaneBend[];
+  /** When sourceKind === 'piano-roll', the roll's tempo map at render time (lib/rollTempo):
+   *  its tempo changes, ramps and fermatas, scaled so it starts at `sourceBpm`. Live
+   *  playback, drawing and every re-render time the notes through it. Absent on a clip
+   *  at one tempo, and on clips bounced before the roll had a tempo map. */
+  sourceTempoMap?: TempoEvent[];
+  /** When sourceKind === 'piano-roll', the roll's named markers at render time
+   *  (lib/rollMarkers): sections and movements by tick, which "Edit in Piano
+   *  Roll" puts back on the ruler. Absent on a clip with none, and on clips
+   *  bounced before the roll had markers. */
+  sourceMarkers?: RollMarker[];
+  /** When sourceKind === 'piano-roll', the roll part this clip holds (pianoRollStore
+   *  RollPartRef): the roll document shared by the clips of every part bounced
+   *  from one roll, the part's id, place and settings. Opening the clip in the
+   *  roll opens every clip of its document, one part each. Absent on clips
+   *  bounced before the roll had parts; such a clip opens as the roll's one part. */
+  sourceRollPart?: RollPartRef;
   /** GM program (0-127) this MIDI clip plays through live on the timeline; falls
    *  back to the track default, then the global active instrument. Audio clips: undefined. */
   instrumentProgram?: number;
+  /** Bank select (MSB, 1-127) the clip's own program is chosen in, sent before
+   *  it live and in every render (lib/clipProgram clipBank): a roll part's Bank,
+   *  written by the bounce. Absent is bank 0, the General MIDI set. It never
+   *  applies to the track's or the picker's program, nor on a drum track. */
+  instrumentBank?: number;
+  /** The sound bank `instrumentProgram` and `instrumentBank` are picked from
+   *  (lib/bankRegistry): absent is the bundled General MIDI bank. A user bank's
+   *  `instrumentBank` is its own bank select, which the bank's offset turns
+   *  into the one sent (lib/clipProgram clipBank). */
+  instrumentBankId?: string;
   /** The GM program `audioBlob` was actually rendered with. The live scheduler
    *  synthesises MIDI clips from `sourcePianoRoll` and honours instrumentProgram,
    *  but every offline bounce reads the pre-rendered blob — so the two diverge the
    *  moment an instrument is reassigned after insert. Recording what the blob
    *  contains lets the editor re-render it on change and keep export == preview. */
   renderedProgram?: number;
+  /** True when `audioBlob` was rendered on the General MIDI drum channel, with
+   *  `renderedProgram` choosing the kit. A write of `renderedProgram` that does
+   *  not name this field clears it (`clipWithUpdates`), so a render that knows
+   *  nothing about drums is recorded as the melodic render it is. */
+  renderedPercussion?: boolean;
+  /** The bank select `audioBlob` was rendered in, when past 0. A write of
+   *  `renderedProgram` that does not name this field clears it, as it clears
+   *  `renderedPercussion`, so a render that selects no bank is recorded as one. */
+  renderedBank?: number;
   /** Fade-in duration in seconds (0 = no fade). */
   fadeInSec?: number;
   /** Fade-out duration in seconds (0 = no fade). */
@@ -250,16 +423,61 @@ export interface EditorTrack {
   /** Record-armed: target for mic/vocal recording. Shown as a red dot in the
    *  track header. */
   armed?: boolean;
-  /** Default GM program (0-127) for MIDI clips on this track; undefined = global default. */
+  /** Default GM program (0-127) for MIDI clips on this track; undefined = global default.
+   *  On a percussion track it chooses the drum kit (0 = Standard). */
   instrumentProgram?: number;
+  /** A drum track: its MIDI clips play and render on the General MIDI drum
+   *  channel, where a note is a drum and the program is the kit. */
+  isPercussion?: boolean;
+  /** The reverb send (CC 91, 0-127) every MIDI channel of this track opens
+   *  with, live (lib/editMidiScheduler) and in the arrangement's MIDI export
+   *  (lib/arrangementMidi); undefined leaves the synth's own. The symphony
+   *  template sets 0, so the synth's reverb does not double the hall send. */
+  synthReverbSend?: number;
+  /** The bank select inside `instrumentBankId` that `instrumentProgram` is
+   *  picked in (a bank preset picked for the track). Absent is 0. */
+  instrumentBank?: number;
+  /** The sound bank the track's program is picked from (lib/bankRegistry);
+   *  absent is the bundled General MIDI bank. */
+  instrumentBankId?: string;
+  /** Where the track's live MIDI also goes (state/midiOutBus): an output port,
+   *  the channel its first live channel maps to (1-16), and whether the port
+   *  also gets MIDI clock and song position from the transport. Absent: the
+   *  track's MIDI stays inside theDAW. */
+  midiOut?: { id: string; label: string; channel: number; clock?: boolean };
+  /** The track's MIDI plays through its MIDI out port alone: EDIT schedules
+   *  its notes live to the port with no program change, and no synth of
+   *  theDAW's sounds them (lib/clipProgram isExternalOnly). Absent: false. */
+  externalOnly?: boolean;
+  /** How many channels the track rotates notes with per-note expression
+   *  across (lib/mpeRotation), 0 to play them on the track's own channel.
+   *  Absent: MPE_DEFAULT_MEMBERS. */
+  mpeChannels?: number;
   /** Per-track insert FX chain (real-time psychoacoustic rack), spliced between
    *  the track fader and its panner during live playback and offline bounce. */
   fxChain?: ChainEntry[];
+  /**
+   * The track's VST3 instrument: the slot AHEAD of `fxChain` that plays the
+   * track's MIDI clips in place of EDIT's soundfont synths. A `vst3` chain entry
+   * (its `vst` names the plugin and carries the state captured from its
+   * editor), so the live host, the editor window and the state capture treat
+   * it as they treat any hosted plugin, keyed by its `id`. Offline, every
+   * bounce prints it through POST /api/vst/render-midi before the track's
+   * inserts (lib/renderCore printInstrumentTracks); live, liveMixer hosts it at
+   * the head of the track's chain and sends it the track's notes. Undefined, or
+   * `enabled: false`, and the track's MIDI plays on EDIT's synths.
+   */
+  instrument?: ChainEntry;
+  /** How the VST3 instrument in `instrument` is told its notes' articulations
+   *  (lib/articulationMap): 'keyswitch', a note from C0 up before the note, or
+   *  'uacc', Spitfire's UACC values on CC 32. Absent: 'keyswitch'. */
+  articulationSwitch?: Vst3SwitchMode;
   /** Present while the track is FROZEN: its clips + insert chain are rendered to a
    *  single printed stem (so backend-hosted VST3 — which can't run live in the
    *  browser — becomes audible). The originals are stashed here for unfreeze; the
-   *  live fxChain is emptied because every effect is baked into the stem. */
-  frozenOriginal?: { clips: AudioClip[]; fxChain: ChainEntry[] };
+   *  live fxChain is emptied because every effect is baked into the stem, and the
+   *  instrument slot is emptied because the stem holds what it played. */
+  frozenOriginal?: { clips: AudioClip[]; fxChain: ChainEntry[]; instrument?: ChainEntry };
   /** Arrangement hierarchy only — which folder this track sits inside, or the
    *  root when undefined/null. Routing (buses, sends, freeze) is unchanged. */
   parentTrackId?: string | null;
@@ -293,18 +511,78 @@ export interface EditorBus {
 /* ── Automation (Phase E) ─────────────────────────────────────────────────────
    A lane records a parameter's value over timeline time as breakpoints. Playback
    schedules them ahead of the playhead: native AudioParam envelope for vol/pan
-   (sample-accurate), a lookahead writer for FX params. */
-export type AutomationTargetKind = 'trackVolume' | 'trackPan' | 'trackFx' | 'masterFx';
+   (sample-accurate), a lookahead writer for FX params, and EDIT's live MIDI
+   scheduler for a MIDI track's controller (trackMidiCc: the controller's
+   changes on every channel the track's MIDI plays on, lib/editMidiScheduler,
+   written into the arrangement's MIDI export, lib/arrangementMidi). */
+export type AutomationTargetKind = 'trackVolume' | 'trackPan' | 'trackFx' | 'masterFx' | 'trackMidiCc' | 'busFx';
+
+/** The kinds whose target is one parameter of one insert: a track's, a bus's or the master's. */
+export const FX_AUTOMATION_KINDS: readonly AutomationTargetKind[] = ['trackFx', 'busFx', 'masterFx'];
+
+/** True for a target that names an insert's parameter (trackFx, busFx, masterFx). */
+export const isFxAutomationKind = (kind: AutomationTargetKind): boolean => FX_AUTOMATION_KINDS.includes(kind);
 
 export interface AutomationTarget {
   kind: AutomationTargetKind;
-  /** Set for trackVolume / trackPan / trackFx. */
+  /**
+   * The routing node the lane writes to: the track for trackVolume / trackPan /
+   * trackFx / trackMidiCc, and the BUS for busFx. Track ids and bus ids share
+   * one namespace (both are the routing graph's node ids), which is why
+   * `removeBus` and `removeTrack` prune lanes by this one field.
+   */
   trackId?: string;
-  /** ChainEntry id, set for trackFx / masterFx. */
+  /** ChainEntry id, set for trackFx / busFx / masterFx. A masterFx entry sits in
+   *  the master rack or in the master VST chain; the id says which. */
   entryId?: string;
-  /** Effect param key, set for trackFx / masterFx. */
+  /**
+   * Effect param key, set for trackFx / busFx / masterFx: a rack effect's own
+   * key, or `p<index>` for a hosted VST3's parameter (its index in the
+   * plugin's own list, lib/vstLive). For trackMidiCc it is the controller
+   * number as a string ('74'), one a roll part keeps (lib/rollTracks
+   * PART_CONTROLLERS), so the lane saves and reloads through the same field.
+   */
   paramKey?: string;
 }
+
+/** The index of the hosted-plugin parameter a `p<index>` key names, or null for any other key. */
+export const vstParamIndexOfKey = (paramKey: string | undefined): number | null => {
+  const m = /^p(\d+)$/.exec(paramKey ?? '');
+  return m ? Number(m[1]) : null;
+};
+
+/**
+ * The insert an FX lane writes to, wherever it sits: a track's rack, a bus's
+ * rack, the master rack or the master VST chain. Undefined for a target that is
+ * not an FX kind, or whose owner or entry is gone.
+ */
+export const automationEntryFor = (
+  s: Pick<EditorStoreState, 'tracks' | 'buses' | 'masterFxChain' | 'masterVstChain'>,
+  target: AutomationTarget,
+): ChainEntry | undefined => {
+  const { kind, trackId, entryId } = target;
+  if (!entryId) return undefined;
+  if (kind === 'trackFx') return s.tracks.find((t) => t.id === trackId)?.fxChain?.find((e) => e.id === entryId);
+  if (kind === 'busFx') return s.buses.find((b) => b.id === trackId)?.fxChain.find((e) => e.id === entryId);
+  if (kind === 'masterFx') {
+    return s.masterFxChain.find((e) => e.id === entryId) ?? s.masterVstChain.find((e) => e.id === entryId);
+  }
+  return undefined;
+};
+
+/** The automation target of MIDI track `trackId`'s controller `controller` (0-127 values). */
+export const midiCcTarget = (trackId: string, controller: number): AutomationTarget => ({
+  kind: 'trackMidiCc',
+  trackId,
+  paramKey: String(Math.round(controller)),
+});
+
+/** The controller a trackMidiCc target names, or null for any other target or one that names no controller a part keeps. */
+export const midiCcOfTarget = (target: AutomationTarget): number | null => {
+  if (target.kind !== 'trackMidiCc' || target.paramKey === undefined) return null;
+  const cc = Number(target.paramKey);
+  return Number.isInteger(cc) && partController(cc) ? cc : null;
+};
 
 /** One breakpoint: timeline seconds -> value (in the param's natural units).
  *  Structurally identical to `automationModes.CurvePoint`, which is what the pure
@@ -339,12 +617,28 @@ export interface AutomationLane {
   enabled: boolean;
 }
 
-/** Bars-per-what. `num` beats of a `den`-th note each. Document state: it
- *  decides where a bar line falls, so `seekBar`, bar-relative clip nudges and
- *  anything else that counts bars read it instead of assuming 4/4. */
+/** Bars-per-what. `num` beats of a `den`-th note each: the single project meter
+ *  files saved before the arrangement held a meter map (`meterMap`), and what
+ *  the legacy `setTimeSignature` and the `.tasmo` `time_signature` pair speak. */
 export interface TimeSignature {
   num: number;
   den: number;
+}
+
+/** A clip's tempo and meter, offered to the arrangement (see `timeMapOffer`). */
+export interface TimeMapOffer {
+  clipId: string;
+  label: string;
+  /** The clip's maps in words: "7/8 3+2+2, 96-132 BPM". */
+  summary: string;
+  /** Timeline seconds where the clip's first step sits: where adoption starts. */
+  anchorSec: number;
+}
+
+/** "Use song tempo" for a library song: its entry, and the clip lined up with it when one was named. */
+export interface SongTempoRequest {
+  entryId: string;
+  clipId?: string;
 }
 
 /** A meter the editor can actually bar out, or null. Defined in the
@@ -362,6 +656,18 @@ export interface TimelineMarker {
 /** Clip gain as a safe multiplier — unity for undefined, NaN, or negative values.
  *  Every scheduling path (live + the three offline bounces) reads clip gain through
  *  this, so a malformed value can never silence or invert a clip. */
+/** The track's instrument entry when it is switched on and names a plugin, else null. An
+ *  external-only track plays through its MIDI out port alone (lib/clipProgram isExternalOnly),
+ *  so its slot is null there too. */
+export const activeTrackInstrument = (track: Pick<EditorTrack, 'instrument' | 'externalOnly'> | undefined): ChainEntry | null =>
+  track?.externalOnly !== true && track?.instrument?.enabled && track.instrument.vst ? track.instrument : null;
+
+/** The chain a track sounds through: its instrument (when on) ahead of its inserts. */
+export const trackSoundChain = (track: Pick<EditorTrack, 'instrument' | 'fxChain'>): ChainEntry[] => {
+  const instrument = activeTrackInstrument(track);
+  return instrument ? [instrument, ...(track.fxChain ?? [])] : (track.fxChain ?? []);
+};
+
 export const clipPeakGain = (clip: Pick<AudioClip, 'gain'>): number => {
   const g = clip.gain;
   return typeof g === 'number' && Number.isFinite(g) && g >= 0 ? g : 1;
@@ -402,20 +708,49 @@ const takesDigest = (takes: readonly ClipTake[] | undefined): string =>
     .map((t) => `${encodeURIComponent(t.id)}@${t.sourceDuration}+${t.offsetIntoSource}#${t.audioBlob?.size ?? 0}`)
     .join(',');
 
+/** The picker state a signature assumes when its caller names none: soundfonts off. */
+const NO_GLOBAL_VOICE: GlobalVoice = { useSoundfont: false, activeProgram: 0 };
+
 /** One clip's contribution to a freeze signature. Shared by the master
- *  signature and the per-track one, so the two can never drift apart. */
-const clipSignaturePart = (c: AudioClip): string => [
-  c.id, c.trackId, c.startSec, c.durationSec, c.offsetIntoSource,
-  c.fadeInSec ?? 0, c.fadeOutSec ?? 0, c.fadeInCurve ?? 'linear', c.fadeOutCurve ?? 'linear',
-  clipPeakGain(c), c.muted ? 1 : 0,
-  c.timeStretchRate ?? 1, c.stretchMode ?? 'repitch',
-  JSON.stringify(c.warpMarkers ?? []),
-  c.audioBlob.size,
-  // Comping reaches the render exactly twice: through WHICH take plays where
-  // (the digest) and through WHAT those takes hold (the take list).
-  compDigest(c.comp, c.activeTakeIndex),
-  takesDigest(c.takes),
-].join(':');
+ *  signature and the per-track one, so the two can never drift apart.
+ *
+ *  A MIDI clip prints what its notes render to through the voice it has now
+ *  (lib/clipProgram clipVoice: the clip's program, else its track's, else the
+ *  picker's), so its notes, tempo, lanes and bends (lib/midiRender
+ *  midiRenderSig) and that voice are in the signature whether or not it holds a
+ *  render: a clip that plays live renders at export time with the voice it has
+ *  then, so a track's instrument change stales a frozen master even when no
+ *  cached render changes. */
+const clipSignaturePart = (c: AudioClip, track?: EditorTrack, global: GlobalVoice = NO_GLOBAL_VOICE): string => {
+  // A MIDI part is signed by what it plays: its notes, tempo, lanes and bends
+  // (midiRenderSig) and its voice. Its audio is only a cache of that (a bounce
+  // renders a part whose render is missing or out of date, and no audio edit
+  // runs on a part with notes), so holding, keeping, dropping or re-rendering
+  // that cache changes nothing a bounce prints: its size stays out, and so does
+  // the length of a part that shows its whole source, which a render stretches
+  // to its ring-out (lib/clipRenderWindow) as a bounce's own render does. A
+  // part the user trimmed is signed by its window.
+  let midiPart = '';
+  const midi = hasMidiNotes(c);
+  if (midi) {
+    const voice = clipVoice(c, track, global);
+    // A bank past 0 (a roll part's Bank) selects another preset, so it is part of the voice; bank 0 signs as it always has.
+    midiPart = `${midiRenderSig(c)}/${voice.program ?? '-'}${voice.percussion ? 'd' : ''}${voice.bank ? `b${voice.bank}` : ''}`;
+  }
+  return [
+    c.id, c.trackId, c.startSec, midi && showsWholeSource(c) ? 'whole' : c.durationSec, c.offsetIntoSource,
+    c.fadeInSec ?? 0, c.fadeOutSec ?? 0, c.fadeInCurve ?? 'linear', c.fadeOutCurve ?? 'linear',
+    clipPeakGain(c), c.muted ? 1 : 0,
+    c.timeStretchRate ?? 1, c.stretchMode ?? 'repitch',
+    JSON.stringify(c.warpMarkers ?? []),
+    midi ? '' : c.audioBlob?.size ?? 0,
+    midiPart,
+    // Comping reaches the render exactly twice: through WHICH take plays where
+    // (the digest) and through WHAT those takes hold (the take list).
+    compDigest(c.comp, c.activeTakeIndex),
+    takesDigest(c.takes),
+  ].join(':');
+};
 
 /** One track strip's contribution. */
 const trackSignaturePart = (t: EditorTrack): string =>
@@ -431,6 +766,17 @@ const trackSignaturePart = (t: EditorTrack): string =>
  * learned to play them, which meant editing a fade shape left a frozen master
  * claiming to be current. `peaks` is the counter-example — derived drawing data
  * no renderer ever reads.
+ *
+ * `global` is the instrument picker (soundfontEngine getGlobalVoice): a MIDI
+ * clip with no program of its own or on its track renders through it. Left
+ * out, the signature assumes soundfonts are off.
+ *
+ * `buses`, `routing` and `automationLanes` are what the master bounce reads
+ * past the tracks: the bus racks (their VST3 inserts print into the frozen
+ * master), where each strip goes, and every lane it bakes (a lane that is
+ * switched on and holds a breakpoint; no other reaches it). Every call that
+ * signs the document passes them (`documentFreezeSignature`), so a frozen
+ * master goes stale when one of them changes.
  */
 export const freezeSignature = (doc: {
   clips: readonly AudioClip[];
@@ -438,10 +784,15 @@ export const freezeSignature = (doc: {
   masterFxChain: readonly ChainEntry[];
   masterVstChain: readonly ChainEntry[];
   bpm: number;
+  global?: GlobalVoice;
+  buses?: readonly EditorBus[];
+  routing?: RoutingGraph;
+  automationLanes?: readonly AutomationLane[];
 }): string => {
   // A clip's muted flag is part of the shape because the bounce drops muted
   // clips, so toggling mute changes the rendered master.
-  const clipPart = doc.clips.map(clipSignaturePart).join('|');
+  const trackById = new Map(doc.tracks.map((t): [string, EditorTrack] => [t.id, t]));
+  const clipPart = doc.clips.map((c) => clipSignaturePart(c, trackById.get(c.trackId), doc.global)).join('|');
   // Track parts are sorted by id: the master bounce SUMS the tracks, so the
   // arrangement's row order never reaches the render, and a pure reorder must
   // not flag a frozen master stale. Each part still carries its id, so a change
@@ -450,11 +801,44 @@ export const freezeSignature = (doc: {
     .sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0))
     .map(trackSignaturePart)
     .join('|');
-  return [
+  const parts: (string | number)[] = [
     clipPart, trackPart,
     JSON.stringify(doc.masterFxChain), JSON.stringify(doc.masterVstChain), doc.bpm,
-  ].join('::');
+  ];
+  if (doc.buses || doc.routing || doc.automationLanes) {
+    parts.push(
+      // What a bounce reads of a bus and of the graph, not their display names:
+      // a renamed bus or track is the same mix.
+      JSON.stringify((doc.buses ?? []).map((b) => [b.id, b.volume, b.mute, b.fxChain])),
+      JSON.stringify({ nodes: (doc.routing?.nodes ?? []).map((n) => n.id), edges: doc.routing?.edges ?? [] }),
+      // The lanes a bounce reads: switched on, with a breakpoint (renderCore's
+      // lane filter, and lib/midiCcAutomation's). An empty lane opened from
+      // the picker, or an edit to a lane that is switched off, is the same mix.
+      JSON.stringify(
+        (doc.automationLanes ?? []).filter((l) => l.enabled && l.points.length > 0).map((l) => [l.target, l.points]),
+      ),
+    );
+  }
+  return parts.join('::');
 };
+
+/** `freezeSignature` of the document as the store holds it, every field the
+ *  master bounce reads included. The one way the app signs a frozen master, so
+ *  the signature a freeze stamps and the one it is compared with cannot differ. */
+export const documentFreezeSignature = (
+  s: Pick<EditorStoreState, 'clips' | 'tracks' | 'masterFxChain' | 'masterVstChain' | 'bpm' | 'buses' | 'routing' | 'automationLanes'>,
+  global?: GlobalVoice,
+): string => freezeSignature({
+  clips: s.clips,
+  tracks: s.tracks,
+  masterFxChain: s.masterFxChain,
+  masterVstChain: s.masterVstChain,
+  bpm: s.bpm,
+  global,
+  buses: s.buses,
+  routing: s.routing,
+  automationLanes: s.automationLanes,
+});
 
 /**
  * The same signature scoped to ONE track's printed stem: that track's clips and
@@ -467,10 +851,11 @@ export const freezeSignature = (doc: {
  * which is exactly the over-invalidation a per-track signature exists to avoid.
  *
  * `clips` may be the whole document: the filter is here, so a caller cannot
- * sign a track against someone else's clips.
+ * sign a track against someone else's clips. `global` is the instrument picker,
+ * as for freezeSignature.
  */
-export const trackFreezeSignature = (track: EditorTrack, clips: readonly AudioClip[]): string => [
-  clips.filter((c) => c.trackId === track.id).map(clipSignaturePart).join('|'),
+export const trackFreezeSignature = (track: EditorTrack, clips: readonly AudioClip[], global?: GlobalVoice): string => [
+  clips.filter((c) => c.trackId === track.id).map((c) => clipSignaturePart(c, track, global)).join('|'),
   trackSignaturePart(track),
 ].join('::');
 
@@ -534,7 +919,7 @@ const writeHoldSpan = (
 /** The value a parameter is actually sitting at, for a lane that has no points to
  *  sample. Null when the target no longer resolves (a deleted track or FX entry). */
 const storedValueForTarget = (
-  s: Pick<EditorStoreState, 'tracks' | 'masterFxChain'>,
+  s: Pick<EditorStoreState, 'tracks' | 'buses' | 'masterFxChain' | 'masterVstChain'>,
   target: AutomationTarget,
 ): number | null => {
   const { kind, trackId, entryId, paramKey } = target;
@@ -543,11 +928,14 @@ const storedValueForTarget = (
     if (!track) return null;
     return kind === 'trackVolume' ? track.volume : track.pan;
   }
+  if (kind === 'trackMidiCc') {
+    // A controller has no stored value of its own: the channel starts where the synth starts it.
+    const cc = midiCcOfTarget(target);
+    if (cc === null || !s.tracks.some((t) => t.id === trackId)) return null;
+    return partController(cc)?.initial ?? 0;
+  }
   if (!entryId || !paramKey) return null;
-  const chain = kind === 'masterFx'
-    ? s.masterFxChain
-    : s.tracks.find((t) => t.id === trackId)?.fxChain;
-  const v = chain?.find((e) => e.id === entryId)?.params?.[paramKey];
+  const v = automationEntryFor(s, target)?.params?.[paramKey];
   return typeof v === 'number' && Number.isFinite(v) ? v : null;
 };
 
@@ -566,9 +954,36 @@ interface EditorStoreState {
   playheadSec: number;
   isPlaying: boolean;
   snap: SnapDivision;
-  bpm: number;              // for snap math
-  /** Project meter. Document state, so it rides undo alongside bpm. */
-  timeSignature: TimeSignature;
+  /** The start tempo: always the tempo of `tempoMap`'s beat-0 event, which the toolbar's BPM field edits. */
+  bpm: number;
+  /**
+   * The arrangement's tempo map (lib/editTimeMap, the roll's own model from
+   * lib/rollTempo): the beat-0 event at `bpm`, then tempo changes, ramps and
+   * fermatas, beats in quarter notes from timeline second 0. Document state:
+   * undo, autosave and .tasmo carry it. The grid, the ruler, snap, bar seeks,
+   * bar nudges and the transport click read it; state/tempoStore mirrors it.
+   * Clips stay where they sit in seconds when it changes.
+   */
+  tempoMap: TempoEvent[];
+  /**
+   * The arrangement's time signatures by bar (lib/meterMap), bar 0 at timeline
+   * second 0 with no pickup. Document state beside `tempoMap`, read by the same
+   * surfaces. A file that saved only a single meter opens as a one-segment map.
+   */
+  meterMap: MeterSegment[];
+  /**
+   * A clip whose tempo or meter differs from the arrangement's, offered for
+   * adoption when it arrives from the roll or a MIDI file. Workspace state: not
+   * undo, not saved.
+   */
+  timeMapOffer: TimeMapOffer | null;
+  /**
+   * "Use song tempo" asked for a song, from a clip's menu or a library entry's:
+   * EDIT shows what the song's tempo and meter would change and applies them
+   * on a press (components/audio/SongTempoDialog). Workspace state: not undo,
+   * not saved.
+   */
+  songTempoRequest: SongTempoRequest | null;
   inpaintSelection: InpaintSelection | null;
   /* ── Workspace selection (batch 11) ───────────────────────────────────────
      Held here rather than in WaveformEditor's local state because EDIT is
@@ -636,9 +1051,17 @@ interface EditorStoreState {
      *  belonging to neither is pruned (see `migrateRouting`). */
     routing?: RoutingGraph;
     buses?: EditorBus[];
-    /** The project's meter. Absent (or unusable) leaves the session's alone,
-     *  exactly as `bpm` does. */
+    /** The project's single meter, as files written before meter maps saved
+     *  it. Used when `meterMap` is absent; absent (or unusable) too, the
+     *  session's bar-1 meter carries over as a one-meter map, as the start
+     *  tempo does for `bpm`. */
     timeSignature?: TimeSignature;
+    /** The project's meter map. Wins over `timeSignature`. */
+    meterMap?: readonly MeterSegment[];
+    /** The project's tempo map. Its beat-0 tempo wins over `bpm`; absent, a
+     *  given `bpm` makes a one-tempo map, and no `bpm` a one-tempo map at the
+     *  session's start tempo. */
+    tempoMap?: readonly TempoEvent[];
   }) => void;
   addTrack: (overrides?: Partial<EditorTrack>) => string;
   /** A new lane at `index` (0 = above every lane, `tracks.length` = below
@@ -647,6 +1070,22 @@ interface EditorStoreState {
   insertTrack: (index: number, overrides?: Partial<EditorTrack>) => string;
   removeTrack: (id: string) => void;
   updateTrack: (id: string, updates: Partial<EditorTrack>) => void;
+  /** Make a track a drum track (`on`) or a melodic one. A program is an
+   *  instrument on one and a kit on the other, so the track's program and every
+   *  program its clips hold are cleared with the flag, and the track and its
+   *  clips start on their defaults. One undo step; a flag already set writes nothing. */
+  setTrackPercussion: (id: string, on: boolean) => void;
+  /**
+   * Choose a track's voice: a melodic GM program (`drums` false) or a drum kit
+   * (`drums` true); `program` undefined is the default instrument or kit. A
+   * choice of the other kind flips the track's drum flag with it: a melodic
+   * instrument on a drum track turns drums off, a kit on a melodic track turns
+   * them on, and the programs its clips hold are cleared as setTrackPercussion
+   * does, with a LOG line naming the change. One undo step; a choice the track
+   * already holds writes nothing.
+   */
+  /** Set a track's instrument: a program (a kit on a drum track), and for a bank preset the bank it is picked from and its bank select there. */
+  setTrackVoice: (id: string, program: number | undefined, drums: boolean, sound?: { bankId: string; bank: number }) => void;
   /** Put `orderedIds` at the top in the order given; every track not named keeps
    *  its relative position after them. Unknown ids are ignored, so a partial or
    *  stale list can reorder but never drop a track. */
@@ -784,10 +1223,48 @@ interface EditorStoreState {
   setPlayhead: (s: number) => void;
   setPlaying: (p: boolean) => void;
   setSnap: (s: SnapDivision) => void;
+  /** Set the start tempo (the tempo map's beat-0 event), clamped to the app's
+   *  20-300 BPM with its fraction kept; later tempo changes stay. Non-finite is ignored. */
   setBpm: (b: number) => void;
-  /** Set the project meter. A meter the editor cannot bar out is refused (no-op)
-   *  rather than clamped — see {@link validTimeSignature}. */
+  /** Set bar 1's meter, keeping every later meter change. A meter the editor
+   *  cannot bar out is refused (no-op) rather than clamped — see
+   *  {@link validTimeSignature}. */
   setTimeSignature: (num: number, den: number) => void;
+  /** Replace the meter map (sanitized). An equal map writes nothing. One undo step. */
+  setMeterMap: (map: readonly MeterSegment[]) => void;
+  /** Start `meter` at 0-based `bar`, holding to the next change. A meter that is
+   *  not valid (lib/meterMap sanitizeMeter) is refused. One undo step. */
+  setMeterAt: (bar: number, meter: Meter) => void;
+  /** Remove the meter change at 0-based `bar`; bar 0 always keeps a meter. */
+  removeMeterChange: (bar: number) => void;
+  /** Replace the tempo map (sanitized). Its beat-0 tempo becomes `bpm`; with
+   *  none, the current `bpm` starts it. An equal map writes nothing. */
+  setTempoMap: (events: readonly TempoEvent[]) => void;
+  /** Add a tempo change, or a fermata when `event.fermata` is set, replacing one
+   *  of its kind at its beat (on the roll's ticks). One undo step. */
+  addTempoEvent: (event: TempoEvent) => void;
+  /** Move, re-value or re-shape the event of `kind` at `beat`. The start tempo
+   *  stays at beat 0. Writes under one coalesce key, so a run of typed values
+   *  on one event folds into one step. */
+  moveTempoEvent: (beat: number, kind: EditTempoEventKind, patch: Partial<TempoEvent>) => void;
+  /** Remove the event of `kind` at `beat`. The start tempo is never removed. */
+  removeTempoEvent: (beat: number, kind: EditTempoEventKind) => void;
+  /** Offer a clip's tempo and meter when they differ from the arrangement's
+   *  (sets `timeMapOffer`; clears it when they match or cannot be adopted). */
+  offerClipTimeMaps: (clipId: string) => void;
+  /** Drop the offer without changing anything. */
+  dismissTimeMapOffer: () => void;
+  /** Take a piano-roll clip's tempo and meter into the arrangement from the
+   *  clip's first step on (lib/editTimeMap adoptClipTimeMaps). One undo step.
+   *  Returns the reason when it cannot. Clears the offer either way. */
+  adoptClipTimeMaps: (clipId: string) => { ok: true; error?: undefined } | { ok: false; error: string };
+  /** Replace the tempo map and the meter map together, each sanitized, as one
+   *  edit: one undo step takes both back. False when neither changes. */
+  setTimeMaps: (tempoMap: readonly TempoEvent[], meterMap: readonly MeterSegment[]) => boolean;
+  /** Ask EDIT to show "Use song tempo" for a library song, lined up with `clipId` when given. */
+  requestSongTempo: (req: SongTempoRequest) => void;
+  /** Close the song-tempo preview without changing anything. */
+  dismissSongTempoRequest: () => void;
   setInpaintSelection: (sel: InpaintSelection | null) => void;
   clearInpaintSelection: () => void;
   /** Store a time selection. Stores null when either bound is non-finite,
@@ -890,9 +1367,16 @@ interface EditorStoreState {
 
   // Bus FX racks (mirror the per-track ones)
   addBusEffect: (busId: string, effectId: string) => void;
+  /** Append a VST3 plugin to a bus's insert chain. Live, it is hosted on the
+   *  bus strip like a track insert; offline, the print runs it at its place in
+   *  the bus chain (lib/render/insertPrint). */
+  addBusVst: (busId: string, plugin: VstNode) => void;
   removeBusEffect: (busId: string, entryId: string) => void;
+  reorderBusEffect: (busId: string, from: number, to: number) => void;
   toggleBusEffect: (busId: string, entryId: string) => void;
   updateBusEffectParams: (busId: string, entryId: string, params: Record<string, number>) => void;
+  /** Store a captured plugin state on a bus's VST entry; see `setTrackVstRawState`. */
+  setBusVstRawState: (busId: string, entryId: string, rawState: string, stateHost?: VstStateHost) => void;
 
   // Master FX rack
   addMasterEffect: (effectId: string) => void;
@@ -924,6 +1408,13 @@ interface EditorStoreState {
     rawState: string,
     stateHost?: VstStateHost,
   ) => void;
+  /** Put a VST3 instrument in the track's instrument slot, or empty the slot
+   *  with null. The track's MIDI then plays and prints through it. One undo step. */
+  setTrackInstrument: (trackId: string, plugin: VstNode | null) => void;
+  /** Switch the instrument slot on or off, keeping the plugin and its state. */
+  toggleTrackInstrument: (trackId: string) => void;
+  /** Store the instrument's captured plugin state, as `setTrackVstRawState` does for an insert. */
+  setTrackInstrumentRawState: (trackId: string, rawState: string, stateHost?: VstStateHost) => void;
   /** Replace an existing chain entry's effect with a live rack effect (reset to
    *  its defaults, enabled), keeping the entry's id + slot. Used to "rebuild" an
    *  imported device that came in inert so a controller mapping has a live home. */
@@ -983,9 +1474,32 @@ interface EditorStoreState {
   setLoopRegion: (start: number, end: number) => void;
   clearLoop: () => void;
   addMarker: (t: number, label?: string) => void;
+  /**
+   * Put saved markers back on the timeline WITH their ids (a .tasmo reopen,
+   * lib/projectImport applyTasmoMarkersAndLoop). The id is what a roll clip's
+   * bounce finds its own EDIT markers by (`roll:<clip>:<marker>`), so a marker
+   * that came back under a fresh id would be doubled by the next bounce. A
+   * marker whose id is already on the timeline replaces it; an entry with no
+   * usable id or place gets a fresh id or is dropped. Every other marker stays.
+   */
+  restoreMarkers: (markers: readonly TimelineMarker[]) => void;
   removeMarker: (id: string) => void;
   renameMarker: (id: string, label: string) => void;
   moveMarker: (id: string, t: number) => void;
+  /**
+   * Replace the timeline markers a roll clip wrote (ids `roll:<clipId>:…`,
+   * lib/rollMarkers) with `markers`; every other marker stays. The piano roll's
+   * bounce calls it with the roll's markers at their seconds in the clip, so a
+   * second bounce moves and renames them and never doubles them.
+   */
+  setClipRollMarkers: (clipId: string, markers: readonly TimelineMarker[]) => void;
+  /**
+   * Replace the section markers "Add section markers" wrote on clip `clipId`
+   * (ids `sect:<clipId>:…`, lib/songSections) with `markers`; every other
+   * marker stays. One undo step; a second add moves and renames them and
+   * never doubles them.
+   */
+  setClipSectionMarkers: (clipId: string, markers: readonly TimelineMarker[]) => void;
 
   // Undo / redo (Phase D). Snapshots capture the document slices below; because
   // every mutation replaces arrays immutably, a snapshot just references the prior
@@ -1049,6 +1563,9 @@ interface EditorStoreState {
    *  keyed on the entry, so a 30 Hz burst from one editor gesture — and the
    *  state capture that ends it — coalesce into a single step. */
   setMasterVstParams: (entryId: string, params: Record<string, number>) => void;
+  /** Bypass (or bring back) one master VST entry: live, the chain passes it
+   *  dry, and the freeze and every export skip it. */
+  toggleMasterVst: (entryId: string) => void;
   removeMasterVst: (entryId: string) => void;
   reorderMasterVst: (from: number, to: number) => void;
   clearMasterVst: () => void;
@@ -1076,7 +1593,10 @@ export interface EditorHistorySnapshot {
   automationLanes: AutomationLane[];
   markers: TimelineMarker[];
   bpm: number;
-  timeSignature: TimeSignature;
+  /** The arrangement's tempo and meter maps: document state, so undo takes a
+   *  tempo or meter edit back like any other edit. */
+  tempoMap: TempoEvent[];
+  meterMap: MeterSegment[];
   /** Routing is document state: undoing a "route drums into the drum bus" must
    *  take the edge back, and it must take the bus strip back with it — hence
    *  both slices, restored together. */
@@ -1138,13 +1658,17 @@ const migrateRouting = (
   if (!g.nodes.some((n) => n.id === MASTER_ID)) {
     g = { nodes: [...emptyGraph().nodes, ...g.nodes], edges: g.edges };
   }
+  // A folder is an arrangement row with no audio node (`addFolderFromSelectedTracks`
+  // and `addTrack` give it none), so a loaded one gets none either, and a node a
+  // saved graph holds for one is pruned with the other dead nodes.
+  const audioTracks = tracks.filter((t) => !t.isFolder);
   const live = new Set<string>([MASTER_ID]);
-  for (const t of tracks) live.add(t.id);
+  for (const t of audioTracks) live.add(t.id);
   for (const b of buses) live.add(b.id);
   for (const id of g.nodes.map((n) => n.id)) {
     if (!live.has(id)) g = graphRemoveNode(g, id);
   }
-  for (const t of tracks) g = ensureTrackNode(g, t.id, t.name);
+  for (const t of audioTracks) g = ensureTrackNode(g, t.id, t.name);
   for (const b of buses) g = graphAddBus(g, b.id, b.name);
   return g;
 };
@@ -1233,8 +1757,8 @@ const takesOf = (clip: AudioClip): ClipTake[] =>
 const liveClipBlobs = (clips: readonly AudioClip[]): Set<Blob> => {
   const blobs = new Set<Blob>();
   for (const c of clips) {
-    blobs.add(c.audioBlob);
-    for (const take of c.takes ?? []) blobs.add(take.audioBlob);
+    if (c.audioBlob) blobs.add(c.audioBlob);
+    for (const take of c.takes ?? []) if (take?.audioBlob) blobs.add(take.audioBlob);
   }
   return blobs;
 };
@@ -1269,11 +1793,24 @@ const allDocumentClips = (state: { clips: readonly AudioClip[]; tracks: readonly
 const releaseClipAudio = (removed: readonly AudioClip[], live: readonly AudioClip[]): void => {
   const keep = liveClipBlobs(live);
   for (const clip of removed) {
-    if (!keep.has(clip.audioBlob)) releaseDecoded(clip.audioBlob);
+    if (clip.audioBlob && !keep.has(clip.audioBlob)) releaseDecoded(clip.audioBlob);
     for (const take of clip.takes ?? []) {
-      if (!keep.has(take.audioBlob)) releaseDecoded(take.audioBlob);
+      if (take?.audioBlob && !keep.has(take.audioBlob)) releaseDecoded(take.audioBlob);
     }
   }
+};
+
+/** A write gave `before`'s clip new audio, or took its audio away (a MIDI
+ *  clip's render replaced by a new one, or dropped so the clip plays live):
+ *  free the decode cache's hold on the old Blob unless a clip in the document
+ *  still reads it — a split's sibling, a copy, another take. Undo keeps the old
+ *  Blob and decodes it again on its next play, as for a removal
+ *  (releaseClipAudio). Without this every re-render of a cached MIDI clip left
+ *  the previous render's decoded PCM resident for the life of the tab. */
+const releaseReplacedAudio = (before: AudioClip, state: { clips: readonly AudioClip[]; tracks: readonly EditorTrack[] }): void => {
+  if (!before.audioBlob) return;
+  if (state.clips.find((c) => c.id === before.id)?.audioBlob === before.audioBlob) return;
+  releaseClipAudio([{ ...before, takes: undefined }], allDocumentClips(state));
 };
 
 /** Which take the clip is mirroring. Undefined — and anything that does not
@@ -1362,7 +1899,45 @@ const mirrorOntoTakes = (clip: AudioClip, updates: Partial<AudioClip>): ClipTake
 /** `{ ...clip, ...updates }` with the take list kept in step (`mirrorOntoTakes`). */
 const clipWithUpdates = (clip: AudioClip, updates: Partial<AudioClip>): AudioClip => {
   const takes = mirrorOntoTakes(clip, updates);
-  return takes ? { ...clip, ...updates, takes } : { ...clip, ...updates };
+  let next = takes ? { ...clip, ...updates, takes } : { ...clip, ...updates };
+  // New audio that does not say what it was rendered from is not the render
+  // `renderSig` describes, so the old signature goes with the old audio
+  // (lib/midiRender then trusts the new audio for its notes, as it trusts a
+  // render saved before signatures existed).
+  if ('audioBlob' in updates && !('renderSig' in updates) && next.renderSig !== undefined) {
+    const { renderSig: _sig, ...rest } = next;
+    next = rest;
+  }
+  // The same holds for the mark that the audio was rendered only so the part
+  // could be heard: other audio (an audio edit's), or none, is not that render.
+  if ('audioBlob' in updates && !('renderAuto' in updates) && next.renderAuto !== undefined) {
+    const { renderAuto: _auto, ...rest } = next;
+    next = rest;
+  }
+  // New audio is the song's time only when the write says where it sits in it
+  // (a beat match's stretch does, lib/beatMatchRun). Reversed, re-generated or
+  // bounced audio does not, and a stale tie would put the song's bar lines in
+  // the wrong places.
+  if ('audioBlob' in updates && !('songTime' in updates) && next.songTime !== undefined) {
+    const { songTime: _song, ...rest } = next;
+    next = rest;
+  }
+  // A render stamps `renderedProgram`. One that does not say it rendered drums
+  // rendered melodic, and one that names no bank rendered bank 0, so a stamp
+  // from an earlier render does not survive it.
+  if ('renderedProgram' in updates) {
+    let out = next;
+    if (!('renderedPercussion' in updates) && out.renderedPercussion !== undefined) {
+      const { renderedPercussion: _drums, ...melodic } = out;
+      out = melodic;
+    }
+    if (!('renderedBank' in updates) && out.renderedBank !== undefined) {
+      const { renderedBank: _bank, ...plain } = out;
+      out = plain;
+    }
+    return out;
+  }
+  return next;
 };
 
 /**
@@ -1466,6 +2041,9 @@ const controlKeyForTarget = (target: AutomationTarget): string => {
     case 'trackPan': return `track:${target.trackId ?? ''}:pan`;
     case 'trackFx': return `track:${target.trackId ?? ''}:fx:${target.entryId ?? ''}`;
     case 'masterFx': return `master:fx:${target.entryId ?? ''}`;
+    case 'trackMidiCc': return `track:${target.trackId ?? ''}:cc:${target.paramKey ?? ''}`;
+    // `updateBusEffectParams`' own key, so an armed knob drag on a bus insert is one gesture.
+    case 'busFx': return `bus:${target.trackId ?? ''}:fx:${target.entryId ?? ''}`;
   }
 };
 
@@ -1510,7 +2088,8 @@ const docSnapshot = (s: EditorStoreState): EditorHistorySnapshot => ({
   automationLanes: s.automationLanes,
   markers: s.markers,
   bpm: s.bpm,
-  timeSignature: s.timeSignature,
+  tempoMap: s.tempoMap,
+  meterMap: s.meterMap,
   routing: s.routing,
   buses: s.buses,
 });
@@ -1611,7 +2190,10 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
   isPlaying: false,
   snap: '1/16',
   bpm: 120,
-  timeSignature: { num: 4, den: 4 },
+  tempoMap: editDefaultTempoMap(120),
+  meterMap: editDefaultMeterMap(),
+  timeMapOffer: null,
+  songTempoRequest: null,
   inpaintSelection: null,
   timeSelection: null,
   editCursorSec: 0,
@@ -1633,7 +2215,7 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
   snapshots: {},
   dirty: false,
 
-  loadProject: ({ tracks, clips, bpm, routing, buses, timeSignature }) => {
+  loadProject: ({ tracks, clips, bpm, routing, buses, timeSignature, meterMap, tempoMap }) => {
     // Suppress undo recording for the bulk swap, then start the loaded project as
     // a fresh document (empty undo/redo) so the user can't undo back into the
     // previous session's tracks.
@@ -1672,10 +2254,12 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
       playheadSec: 0,
       scrollSec: 0,
       isPlaying: false,
-      bpm: bpm && Number.isFinite(bpm) ? Math.max(40, Math.min(240, bpm)) : get().bpm,
-      // Same rule as bpm: a project that carries a meter sets it, one that does
-      // not leaves the session's alone rather than silently forcing 4/4.
-      timeSignature: (timeSignature && validTimeSignature(timeSignature.num, timeSignature.den)) || get().timeSignature,
+      // A project that carries a tempo or a meter sets it; one that does not
+      // (New Project) keeps the session's start tempo and bar-1 meter rather
+      // than silently forcing 120 or 4/4, and none of its later changes.
+      ...loadedTimeMaps(get(), { bpm, timeSignature, meterMap, tempoMap }),
+      timeMapOffer: null,
+      songTempoRequest: null,
       markers: [],
       automationLanes: [],
       // A record pass cannot survive the document it was writing into.
@@ -1789,6 +2373,42 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
     }));
   },
 
+  setTrackVoice: (id, program, drums, sound) => {
+    const track = get().tracks.find((t) => t.id === id);
+    if (!track) return;
+    const prog = program === undefined || !Number.isFinite(program) ? undefined : Math.max(0, Math.min(127, Math.round(program)));
+    const flip = (track.isPercussion === true) !== drums;
+    // A bank preset keeps its bank and bank select; a bare program is the bundled bank's bank 0.
+    const bankId = prog !== undefined && sound && sound.bankId !== BUNDLED_BANK_ID ? sound.bankId : undefined;
+    const bank = prog !== undefined && sound && sound.bank > 0 ? Math.max(0, Math.min(127, Math.round(sound.bank))) : undefined;
+    if (!flip && Object.is(track.instrumentProgram, prog) && track.instrumentBankId === bankId && track.instrumentBank === bank && !track.externalOnly) return;
+    coalesceAs(null);
+    set((s) => ({
+      // A voice of theDAW's ends external-only playing: the track sounds through its instrument again.
+      tracks: s.tracks.map((t) => (t.id === id ? { ...t, isPercussion: drums ? true : undefined, instrumentProgram: prog, instrumentBank: bank, instrumentBankId: bankId, externalOnly: undefined } : t)),
+      // A flip clears each clip's own program, and the bank that program was chosen in (lib/clipProgram clipBank).
+      clips: flip
+        ? s.clips.map((c) => (c.trackId === id && c.instrumentProgram !== undefined ? { ...c, instrumentProgram: undefined, instrumentBank: undefined, instrumentBankId: undefined } : c))
+        : s.clips,
+    }));
+    if (flip) {
+      logInfo('editor', drums
+        ? `Track "${track.name}": the drum kit ${drumKitName(prog ?? 0)} turned it into a drum track (Ctrl+Z undoes it)`
+        : `Track "${track.name}": the melodic instrument ${prog === undefined ? 'Default' : gmShortName(prog)} turned its drum flag off (Ctrl+Z undoes it)`);
+    }
+  },
+
+  setTrackPercussion: (id, on) => {
+    const track = get().tracks.find((t) => t.id === id);
+    if (!track || (track.isPercussion === true) === on) return;
+    coalesceAs(null);
+    set((s) => ({
+      tracks: s.tracks.map((t) => (t.id === id ? { ...t, isPercussion: on ? true : undefined, instrumentProgram: undefined, instrumentBank: undefined, instrumentBankId: undefined } : t)),
+      // Each clip's own program goes, with the bank it was picked in (lib/clipProgram clipBank).
+      clips: s.clips.map((c) => (c.trackId === id && c.instrumentProgram !== undefined ? { ...c, instrumentProgram: undefined, instrumentBank: undefined, instrumentBankId: undefined } : c)),
+    }));
+  },
+
   // Same undo contract as `moveTracks`, which is the pointer-driven version of
   // this: ONE step per call, and an order that does not actually change writes
   // nothing at all (no step, no new `tracks` array for the mixer to re-wire).
@@ -1867,7 +2487,12 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
         clips,
         tracks: s.tracks.map((t) =>
           t.id === trackId
-            ? { ...t, fxChain: [], frozenOriginal: { clips: original, fxChain: t.fxChain ?? [] } }
+            ? {
+                ...t,
+                fxChain: [],
+                instrument: undefined,
+                frozenOriginal: { clips: original, fxChain: t.fxChain ?? [], ...(t.instrument ? { instrument: t.instrument } : {}) },
+              }
             : t,
         ),
         selectedClipId: null,
@@ -1892,7 +2517,7 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
       return {
         clips,
         tracks: s.tracks.map((t) =>
-          t.id === trackId ? { ...t, fxChain: fo.fxChain, frozenOriginal: undefined } : t,
+          t.id === trackId ? { ...t, fxChain: fo.fxChain, instrument: fo.instrument, frozenOriginal: undefined } : t,
         ),
         selectedClipId: null,
         ...pruneSelections(s, clips, s.tracks),
@@ -2036,12 +2661,23 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
     // its key is, instead of starting a second one.
     if (opts?.coalesce) coalesceWithOpenStep(`clip:${id}`);
     else coalesceAs(`clip:${id}`);
-    set((s) => ({
+    set((s) => {
       // A trim / slip on a COMPED clip has to move every take's read head with
       // the clip's own, or the comp goes on playing the untrimmed takes and the
       // next take switch reverts the trim (`mirrorOntoTakes`).
-      clips: s.clips.map((c) => (c.id === id ? clipWithUpdates(c, updates) : c)),
-    }));
+      const cur = s.clips.find((c) => c.id === id) ?? target;
+      const next = clipWithUpdates(cur, updates);
+      const clips = s.clips.map((c) => (c.id === id ? next : c));
+      // The EDIT markers a roll clip's bounce wrote (lib/rollMarkers) sit on its notes, so a move or a
+      // slip carries them along in this same write, and so the same undo step. A left-edge trim moves
+      // the edge and the trim together and leaves them; a change of stretch rate leaves them to the
+      // next bounce, which places them again.
+      const rate = clipStretchRate(cur);
+      if (clipStretchRate(next) !== rate) return { clips };
+      const markers = shiftClipTimelineMarkers(s.markers, id, clipContentOrigin(next, rate) - clipContentOrigin(cur, rate));
+      return markers === s.markers ? { clips } : { clips, markers: [...markers] };
+    });
+    if ('audioBlob' in updates) releaseReplacedAudio(target, get());
   },
 
   removeClip: (id) => {
@@ -2121,13 +2757,19 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
       ...(rightTakes ? { takes: rightTakes } : {}),
       ...clampClipFades({ durationSec: rightDur, fadeInSec: 0, fadeOutSec: clip.fadeOutSec }),
     }, rightTakes, compParts.right);
-    set((s) => ({
-      // Focus follows the new right half; the multi-selection is left alone so
-      // a range command that cuts N selected clips still has N selected after
-      // (the left halves keep their ids — see `WaveformEditor`'s split menu).
-      clips: s.clips.flatMap((c) => (c.id === id ? [left, right] : [c])),
-      selectedClipId: newId,
-    }));
+    set((s) => {
+      // The EDIT markers a roll clip wrote at or past the seam go with the right half (lib/rollMarkers),
+      // so each half moves, and re-bounces, with the notes it holds.
+      const markers = splitClipTimelineMarkers(s.markers, id, newId, clip.startSec + relSplit);
+      return {
+        // Focus follows the new right half; the multi-selection is left alone so
+        // a range command that cuts N selected clips still has N selected after
+        // (the left halves keep their ids — see `WaveformEditor`'s split menu).
+        clips: s.clips.flatMap((c) => (c.id === id ? [left, right] : [c])),
+        selectedClipId: newId,
+        ...(markers === s.markers ? {} : { markers: [...markers] }),
+      };
+    });
     logInfo('editor', `Split clip at ${atSec.toFixed(2)}s → ${left.label} | ${right.label}`);
     return newId;
   },
@@ -2234,7 +2876,8 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
   cachePeaks: (id, peaks) => get().applyClipRender(id, {}, peaks),
 
   applyClipRender: (id, updates, peaks) => {
-    if (!get().clips.some((c) => c.id === id)) return;
+    const before = get().clips.find((c) => c.id === id);
+    if (!before) return;
     historyApplying = true;
     // The render (and the peaks decoded from it) belongs to the take it was made
     // from, not just to the clip: written to the clip alone, a bounce left the
@@ -2249,6 +2892,7 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
       dirty: true,
     }));
     historyApplying = false;
+    if ('audioBlob' in updates) releaseReplacedAudio(before, get());
   },
 
   // ── Takes + comping (#46) ──────────────────────────────────────────────────
@@ -2428,17 +3072,115 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
   setSnap: (s) => set({ snap: s }),
   // The tempo field is a continuous control (a spinner held down, a typed edit
   // one digit at a time), so its writes share one key and fold into one step.
-  setBpm: (b) => { coalesceAs('bpm'); set({ bpm: Math.max(40, Math.min(240, b)) }); },
+  setBpm: (b) => {
+    if (!Number.isFinite(b)) return;
+    const next = clampTempoBpm(b);
+    if (next === get().bpm) return;
+    coalesceAs('bpm');
+    set(tempoSlice(withStartBpm(get().tempoMap, next)));
+  },
   setTimeSignature: (num, den) => {
     const next = validTimeSignature(num, den);
     // A refused meter and a meter that is already set are both non-edits, and a
-    // non-edit never writes (see `updateClip`): `validTimeSignature` hands back
-    // a FRESH object every time, so writing it unconditionally would store an
-    // empty undo step for re-picking the meter the song already has.
-    const cur = get().timeSignature;
-    if (!next || (next.num === cur.num && next.den === cur.den)) return;
+    // non-edit never writes (see `updateClip`), so re-picking the meter the song
+    // already has stores no empty undo step. Bar 1's meter changes; every later
+    // change in the map stays where it is.
+    if (!next) return;
+    const cur = get().meterMap[0]?.meter;
+    if (cur && cur.num === next.num && cur.den === next.den && cur.groups.length === 0) return;
+    get().setMeterAt(0, { num: next.num, den: next.den, groups: [] });
+  },
+  setMeterMap: (map) => {
+    const next = sanitizeEditMeterMap(map);
+    if (sameMeterMap(next, get().meterMap)) return;
     beginUndoStep(); // a meter change is one discrete edit, like a menu action
-    set({ timeSignature: next });
+    set({ meterMap: next });
+  },
+  setMeterAt: (bar, meter) => {
+    if (!Number.isFinite(bar)) return;
+    const clean = sanitizeMeter(meter);
+    if (!clean) return;
+    get().setMeterMap(meterMapSetMeterAt(get().meterMap, Math.max(0, Math.floor(bar)), clean));
+  },
+  removeMeterChange: (bar) => {
+    if (!Number.isFinite(bar) || bar <= 0) return;
+    get().setMeterMap(meterMapRemoveChangeAt(get().meterMap, Math.floor(bar)));
+  },
+  setTempoMap: (events) => {
+    const next = sanitizeEditTempoMap(events ?? [], get().bpm);
+    if (sameTempoMap(next, get().tempoMap)) return;
+    beginUndoStep();
+    set(tempoSlice(next));
+  },
+  addTempoEvent: (event) => {
+    if (!event || !Number.isFinite(event.beat)) return;
+    const next = withTempoEvent(get().tempoMap, event);
+    if (sameTempoMap(next, get().tempoMap)) return;
+    beginUndoStep();
+    set(tempoSlice(next));
+  },
+  moveTempoEvent: (beat, kind, patch) => {
+    const next = withTempoEventMoved(get().tempoMap, beat, kind, patch ?? {});
+    if (!next || sameTempoMap(next, get().tempoMap)) return;
+    // A run of edits to one event (typing a tempo, then its curve) is one gesture.
+    coalesceAs(`tempo-event:${kind}:${beat}`);
+    set(tempoSlice(next));
+  },
+  removeTempoEvent: (beat, kind) => {
+    const next = withoutTempoEvent(get().tempoMap, beat, kind);
+    if (!next) return;
+    beginUndoStep();
+    set(tempoSlice(next));
+  },
+  offerClipTimeMaps: (clipId) => {
+    const s = get();
+    const clip = s.clips.find((c) => c.id === clipId);
+    const res = clip && clip.sourceKind === 'piano-roll'
+      ? adoptClipTimeMapsPure({ tempoMap: s.tempoMap, meterMap: s.meterMap }, clip)
+      : null;
+    if (!clip || !res || !res.ok || !res.changes) {
+      if (s.timeMapOffer) set({ timeMapOffer: null });
+      return;
+    }
+    set({ timeMapOffer: { clipId, label: clip.label, summary: describeClipTime(clip), anchorSec: res.anchorSec } });
+  },
+  dismissTimeMapOffer: () => {
+    if (get().timeMapOffer) set({ timeMapOffer: null });
+  },
+  adoptClipTimeMaps: (clipId) => {
+    const s = get();
+    const clip = s.clips.find((c) => c.id === clipId);
+    if (s.timeMapOffer) set({ timeMapOffer: null });
+    if (!clip) return { ok: false, error: 'That clip is no longer on the timeline.' };
+    if (clip.sourceKind !== 'piano-roll') {
+      return { ok: false, error: `"${clip.label}" is audio; only a MIDI clip carries a tempo map and a meter map.` };
+    }
+    const res = adoptClipTimeMapsPure({ tempoMap: s.tempoMap, meterMap: s.meterMap }, clip);
+    if (!res.ok) return res;
+    if (!res.changes) return { ok: true };
+    // Tempo and meter together are one edit, so one undo step takes both back.
+    beginUndoStep();
+    set({ ...tempoSlice(res.tempoMap), meterMap: res.meterMap });
+    logInfo('editor', `The arrangement now follows "${clip.label}": ${describeClipTime(clip)} from ${res.anchorSec.toFixed(2)}s`);
+    return { ok: true };
+  },
+  setTimeMaps: (tempoMap, meterMap) => {
+    const s = get();
+    const nextTempo = sanitizeEditTempoMap(tempoMap ?? [], s.bpm);
+    const nextMeter = sanitizeEditMeterMap(meterMap);
+    const tempoSame = sameTempoMap(nextTempo, s.tempoMap);
+    const meterSame = sameMeterMap(nextMeter, s.meterMap);
+    if (tempoSame && meterSame) return false;
+    beginUndoStep();
+    set({ ...(tempoSame ? {} : tempoSlice(nextTempo)), ...(meterSame ? {} : { meterMap: nextMeter }) });
+    return true;
+  },
+  requestSongTempo: (req) => {
+    if (!req?.entryId) return;
+    set({ songTempoRequest: { entryId: req.entryId, ...(req.clipId ? { clipId: req.clipId } : {}) } });
+  },
+  dismissSongTempoRequest: () => {
+    if (get().songTempoRequest) set({ songTempoRequest: null });
   },
   setInpaintSelection: (sel) => set({ inpaintSelection: sel }),
   clearInpaintSelection: () => set({ inpaintSelection: null }),
@@ -2609,11 +3351,48 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
       ),
     })),
 
+  addBusVst: (busId, plugin) =>
+    set((s) => ({
+      buses: s.buses.map((b) =>
+        b.id === busId
+          ? { ...b, fxChain: [...b.fxChain, { id: uid(), effect: 'vst3', params: {}, enabled: true, vst: plugin }] }
+          : b,
+      ),
+    })),
+
   removeBusEffect: (busId, entryId) =>
     set((s) => ({
       buses: s.buses.map((b) => (b.id === busId ? { ...b, fxChain: b.fxChain.filter((e) => e.id !== entryId) } : b)),
       automationLanes: s.automationLanes.filter((l) => l.target.entryId !== entryId),
     })),
+
+  reorderBusEffect: (busId, from, to) =>
+    set((s) => ({
+      buses: s.buses.map((b) => {
+        if (b.id !== busId) return b;
+        if (from === to || from < 0 || to < 0 || from >= b.fxChain.length || to >= b.fxChain.length) return b;
+        const next = [...b.fxChain];
+        const [item] = next.splice(from, 1);
+        next.splice(to, 0, item);
+        return { ...b, fxChain: next };
+      }),
+    })),
+
+  setBusVstRawState: (busId, entryId, rawState, stateHost = 'pedalboard') => {
+    coalesceAs(`bus:${busId}:vst:${entryId}`); // see setMasterVstRawState
+    set((s) => ({
+      buses: s.buses.map((b) =>
+        b.id === busId
+          ? {
+              ...b,
+              fxChain: b.fxChain.map((e) =>
+                e.id === entryId && e.vst ? { ...e, vst: { ...e.vst, raw_state: rawState, state_host: stateHost } } : e,
+              ),
+            }
+          : b,
+      ),
+    }));
+  },
 
   toggleBusEffect: (busId, entryId) =>
     set((s) => ({
@@ -2705,10 +3484,18 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
     }));
   },
 
+  toggleMasterVst: (entryId) =>
+    set((s) => ({
+      masterVstChain: s.masterVstChain.map((e) => (e.id === entryId ? { ...e, enabled: !e.enabled } : e)),
+    })),
+
   removeMasterVst: (entryId) =>
     set((s) => ({
       masterVstChain: s.masterVstChain.filter((e) => e.id !== entryId),
       frozenMaster: null,
+      // A lane on the plugin's parameters writes to nothing once it is gone,
+      // as `removeMasterEffect` already rules for the rack.
+      automationLanes: s.automationLanes.filter((l) => l.target.entryId !== entryId),
     })),
 
   reorderMasterVst: (from, to) =>
@@ -2802,6 +3589,42 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
                   : e,
               ),
             }
+          : t,
+      ),
+    }));
+  },
+
+  setTrackInstrument: (trackId, plugin) => {
+    const track = get().tracks.find((t) => t.id === trackId);
+    if (!track) return;
+    set((s) => ({
+      tracks: s.tracks.map((t) =>
+        t.id === trackId
+          ? { ...t, instrument: plugin ? { id: uid(), effect: 'vst3', params: {}, enabled: true, vst: plugin } : undefined }
+          : t,
+      ),
+    }));
+    logInfo(
+      'editor',
+      plugin
+        ? `Track ${track.name} plays its MIDI through ${plugin.plugin_name || plugin.plugin_path}`
+        : `Track ${track.name} plays its MIDI on EDIT's synths again`,
+    );
+  },
+
+  toggleTrackInstrument: (trackId) =>
+    set((s) => ({
+      tracks: s.tracks.map((t) =>
+        t.id === trackId && t.instrument ? { ...t, instrument: { ...t.instrument, enabled: !t.instrument.enabled } } : t,
+      ),
+    })),
+
+  setTrackInstrumentRawState: (trackId, rawState, stateHost = 'pedalboard') => {
+    coalesceAs(`track:${trackId}:instrument`);
+    set((s) => ({
+      tracks: s.tracks.map((t) =>
+        t.id === trackId && t.instrument?.vst
+          ? { ...t, instrument: { ...t.instrument, vst: { ...t.instrument.vst, raw_state: rawState, state_host: stateHost } } }
           : t,
       ),
     }));
@@ -3115,8 +3938,35 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
     set((s) => ({
       markers: [...s.markers, { id: uid(), t: Math.max(0, t), label: label ?? String(s.markers.length + 1) }].sort((x, y) => x.t - y.t),
     })),
+  restoreMarkers: (incoming) =>
+    set((s) => {
+      const byId = new Map<string, TimelineMarker>();
+      for (const m of incoming) {
+        if (!m || typeof m.t !== 'number' || !Number.isFinite(m.t) || m.t < 0) continue;
+        const id = typeof m.id === 'string' && m.id ? m.id : uid();
+        byId.set(id, { id, t: m.t, label: typeof m.label === 'string' && m.label ? m.label : String(byId.size + 1) });
+      }
+      if (byId.size === 0) return {};
+      const kept = s.markers.filter((m) => !byId.has(m.id));
+      return { markers: [...kept, ...byId.values()].sort((x, y) => x.t - y.t) };
+    }),
   removeMarker: (id) => set((s) => ({ markers: s.markers.filter((m) => m.id !== id) })),
   renameMarker: (id, label) => set((s) => ({ markers: s.markers.map((m) => (m.id === id ? { ...m, label } : m)) })),
+  setClipRollMarkers: (clipId, incoming) =>
+    set((s) => {
+      const markers = withClipTimelineMarkers(s.markers, clipId, incoming);
+      // Nothing written when the clip's markers are already these, so a re-bounce with no marker edit is no marker change.
+      const same = markers.length === s.markers.length
+        && markers.every((m, i) => m.id === s.markers[i].id && m.t === s.markers[i].t && m.label === s.markers[i].label);
+      return same ? {} : { markers };
+    }),
+  setClipSectionMarkers: (clipId, incoming) =>
+    set((s) => {
+      const markers = withClipSectionMarkers(s.markers, clipId, incoming);
+      const same = markers.length === s.markers.length
+        && markers.every((m, i) => m.id === s.markers[i].id && m.t === s.markers[i].t && m.label === s.markers[i].label);
+      return same ? {} : { markers };
+    }),
   moveMarker: (id, t) => {
     coalesceAs(`marker:${id}`); // a marker DRAG, one step per marker moved
     set((s) => ({
@@ -3153,7 +4003,8 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
       automationLanes: prev.automationLanes,
       markers: prev.markers,
       bpm: prev.bpm,
-      timeSignature: prev.timeSignature,
+      tempoMap: prev.tempoMap,
+      meterMap: prev.meterMap,
       routing: prev.routing,
       buses: prev.buses,
       // The restored document may lack clips/tracks the selections name.
@@ -3185,7 +4036,8 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
       automationLanes: next.automationLanes,
       markers: next.markers,
       bpm: next.bpm,
-      timeSignature: next.timeSignature,
+      tempoMap: next.tempoMap,
+      meterMap: next.meterMap,
       routing: next.routing,
       buses: next.buses,
       ...pruneSelections(s, next.clips, next.tracks),
@@ -3234,7 +4086,8 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
       automationLanes: snap.automationLanes,
       markers: snap.markers,
       bpm: snap.bpm,
-      timeSignature: snap.timeSignature,
+      tempoMap: snap.tempoMap,
+      meterMap: snap.meterMap,
       routing: snap.routing,
       buses: snap.buses,
       selectedClipId: null,
@@ -3292,10 +4145,8 @@ export const useEditorStore = create<EditorStoreState>()((set, get) => ({
   },
 
   snapSec: (s) => {
-    const { snap, bpm } = get();
-    const step = snapStepSec(snap, bpm);
-    if (step === null) return Math.max(0, s);
-    return Math.max(0, Math.round(s / step) * step);
+    const { snap, tempoMap, meterMap } = get();
+    return editSnapSec({ tempoMap, meterMap }, s, snapGrid(snap));
   },
 }));
 
@@ -3431,7 +4282,8 @@ useEditorStore.subscribe((state, prev) => {
     state.automationLanes === prev.automationLanes &&
     state.markers === prev.markers &&
     state.bpm === prev.bpm &&
-    state.timeSignature === prev.timeSignature &&
+    state.tempoMap === prev.tempoMap &&
+    state.meterMap === prev.meterMap &&
     state.routing === prev.routing &&
     state.buses === prev.buses
   ) return;

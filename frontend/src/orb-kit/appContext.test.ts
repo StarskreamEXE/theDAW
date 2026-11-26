@@ -15,6 +15,8 @@ const context = formattheDAWAppContext({
     audioClipCount: 1,
     bpm: 120,
     timeSignature: { num: 7, den: 8 },
+    meterMap: [{ bar: 1, meter: '7/8' }, { bar: 9, meter: '5/4' }],
+    tempoMap: [{ bar: 1, beat: 0, bpm: 120 }, { bar: 9, beat: 0, bpm: 96, curve: 'linear' }],
     snap: '1/8',
     tool: 'move',
     playheadSec: 0,
@@ -25,8 +27,8 @@ const context = formattheDAWAppContext({
     loop: null,
     markers: [{ id: 'm1', sec: 16, label: 'Drop' }],
     tracks: [
-      { id: 't1', name: 'Track 1', kind: 'audio', volume: 1, pan: 0, mute: false, solo: false, armed: false, frozen: false, instrumentProgram: null, fxChain: [], clipCount: 1 },
-      { id: 't2', name: 'Keys', kind: 'midi', volume: 1, pan: 0, mute: false, solo: false, armed: false, frozen: false, instrumentProgram: 4, fxChain: ['reverb'], clipCount: 1 },
+      { id: 't1', name: 'Track 1', kind: 'audio', volume: 1, pan: 0, mute: false, solo: false, armed: false, frozen: false, instrumentProgram: null, drums: false, fxChain: [], clipCount: 1 },
+      { id: 't2', name: 'Keys', kind: 'midi', volume: 1, pan: 0, mute: false, solo: false, armed: false, frozen: false, instrumentProgram: 4, drums: false, fxChain: ['reverb'], clipCount: 1 },
     ],
     clips: [
       { id: 'c1', label: 'Clip', trackId: 't1', kind: 'audio', startSec: 0, durationSec: 4, muted: false, gain: 1, fadeInSec: 0, fadeOutSec: 0, instrumentProgram: null, noteCount: null, sourceBpm: null },
@@ -106,6 +108,8 @@ assert.match(context, /"wavBitDepth": "16"/);
 // whole selection (not selectedClipId), and editor_restore only accepts a name
 // that already exists.
 assert.match(context, /"timeSignature": \{\s*"num": 7,\s*"den": 8\s*\}/);
+assert.match(context, /"meterMap": \[\s*\{\s*"bar": 1,\s*"meter": "7\/8"\s*\},\s*\{\s*"bar": 9,\s*"meter": "5\/4"\s*\}\s*\]/);
+assert.match(context, /"tempoMap": \[/);
 assert.match(context, /"selectedClipIds": \[\s*"c1",\s*"c2"\s*\]/);
 assert.match(context, /"snapshotNames": \[\s*"before the chorus rewrite"\s*\]/);
 

@@ -21,7 +21,7 @@ import { create } from 'zustand';
 import { useAppUiStore, type CenterTab } from './appUiStore';
 import { useStatusBarStore } from './statusBarStore';
 import { useVstEditorPrefs, type VstEditorMode } from './vstEditorPrefsStore';
-import { vstApi, getNativeWindowHandle, setLiveEditorRectRouter } from '../lib/vstClient';
+import { vstApi, getNativeWindowHandle, setLiveEditorRectRouter, setLiveEditorSizeRouter } from '../lib/vstClient';
 import { setVstLiveStateSink, vstSessions, type VstLiveSession } from '../lib/vstLive/sessionRegistry';
 import { useVstLiveStore } from './vstLiveStore';
 import { beginUndoStep, useEditorStore } from './editorStore';
@@ -34,7 +34,39 @@ import {
   retryVstStateLoad,
   vstStatesLoaded,
 } from './effectChainStore';
-import type { ChainEntry, VstStateStorageOp } from './effectChainStore';
+import type { ChainEntry, VstStateHost, VstStateStorageOp } from './effectChainStore';
+
+/**
+ * A place outside the project's racks that holds hosted plugins: the piano
+ * roll's parts, each of which can play through a VST3 instrument
+ * (state/rollInstruments). This store finds a plugin's entry by its id to write
+ * what its live editor captures, and to know the entry still exists; an owner
+ * registers here so this module never imports the roll.
+ */
+export interface VstEntryOwner {
+  /** The entry with id `entryId`, when this owner holds it. */
+  find(entryId: string): ChainEntry | undefined;
+  /** Store a state the live host captured onto the entry. */
+  setRawState(entryId: string, rawState: string, stateHost: VstStateHost): void;
+}
+const entryOwners = new Set<VstEntryOwner>();
+
+/** Register `owner`; returns the unregister. */
+export function registerVstEntryOwner(owner: VstEntryOwner): () => void {
+  entryOwners.add(owner);
+  return () => {
+    entryOwners.delete(owner);
+  };
+}
+
+/** The entry `entryId` in a registered owner, and that owner. */
+const ownedEntry = (entryId: string): { owner: VstEntryOwner; entry: ChainEntry } | null => {
+  for (const owner of entryOwners) {
+    const entry = owner.find(entryId);
+    if (entry) return { owner, entry };
+  }
+  return null;
+};
 
 /** A VST entry's human name. `plugin_name` is what the chain stored when the
  *  entry was added; a chain saved before the scanner learned real names (or by
@@ -131,8 +163,11 @@ interface LiveEditorRequest {
 let currentLiveRequest: LiveEditorRequest | null = null;
 
 /** How long 'Edit GUI' waits for a `starting` live session to become `live`
- *  before it gives up — see `waitForLiveThenOpen`. */
-export const LIVE_STARTING_WAIT_MS = 5000;
+ *  before it gives up — see `waitForLiveThenOpen`. The backend gives a host 30 s
+ *  to load its plugin (`DEFAULT_SPAWN_TIMEOUT` in backend/modules/vst/live_host.py)
+ *  and reports the failure itself after that, so the wait outlasts it: a plugin
+ *  that takes ten seconds to load opens its window when it is ready. */
+export const LIVE_STARTING_WAIT_MS = 35_000;
 
 /** Test seam for `waitForLiveThenOpen`'s bounded wait: real timers by
  *  default, a fake clock in tests (so a test never actually waits 5 s). */
@@ -163,7 +198,7 @@ export function __setLiveSessionLookupForTest(
 
 /** How long a COLD start may take before 'Edit GUI' gives up: the host process has to spawn and
  *  the plugin has to load (a mastering suite takes several seconds), unlike the warm case above. */
-export const LIVE_COLD_START_WAIT_MS = 30000;
+export const LIVE_COLD_START_WAIT_MS = 45_000;
 
 /** The registry surface open() needs to START a live session for the editor window. */
 export interface LiveSessionHolder {
@@ -278,6 +313,17 @@ function sinkLiveParams(entryId: string, values: Map<number, number>): void {
       return;
     }
   }
+  // A track's instrument slot: its knobs live in the plugin's own state, which
+  // the next capture stores; there is no rack param list to merge them into.
+  // A roll part's instrument likewise.
+  if (ed.tracks.some((t) => t.instrument?.id === entryId) || ownedEntry(entryId)) return;
+  for (const b of ed.buses) {
+    const e = b.fxChain.find((x) => x.id === entryId);
+    if (e) {
+      ed.updateBusEffectParams(b.id, entryId, merge(e.params));
+      return;
+    }
+  }
   const master = ed.masterFxChain.find((e) => e.id === entryId);
   if (master) {
     ed.updateMasterEffectParams(entryId, merge(master.params));
@@ -373,10 +419,30 @@ function sinkLiveRawState(entryId: string, rawState: string): boolean {
       flip();
       return true;
     }
+    if (t.instrument?.id === entryId && t.instrument.vst) {
+      ed.setTrackInstrumentRawState(t.id, rawState, 'thedaw');
+      flip();
+      return true;
+    }
+  }
+  for (const b of ed.buses) {
+    const e = b.fxChain.find((x) => x.id === entryId);
+    if (e?.vst) {
+      ed.setBusVstRawState(b.id, entryId, rawState, 'thedaw');
+      flip();
+      return true;
+    }
   }
   const master = ed.masterVstChain.find((e) => e.id === entryId);
   if (master?.vst) {
     ed.setMasterVstRawState(entryId, rawState, 'thedaw');
+    flip();
+    return true;
+  }
+  // A piano-roll part's instrument, or any other registered owner's plugin.
+  const owned = ownedEntry(entryId);
+  if (owned?.entry.vst) {
+    owned.owner.setRawState(entryId, rawState, 'thedaw');
     flip();
     return true;
   }
@@ -526,6 +592,7 @@ function closeLiveEditor(): void {
   if (!rec) return;
   liveEditor = null;
   setLiveEditorRectRouter(null);
+  setLiveEditorSizeRouter(null);
   window.clearInterval(rec.stateTimer);
   if (rec.paramTimer) {
     window.clearTimeout(rec.paramTimer);
@@ -631,6 +698,9 @@ async function openLiveEditor(
     w: priorRect && priorRect.w > 0 ? priorRect.w : Math.round(480 * dpr),
     h: priorRect && priorRect.h > 0 ? priorRect.h : Math.round(320 * dpr),
   };
+  // The host acknowledges this request by repeating its box; the live store
+  // needs to know the box to tell that acknowledgement from the editor's size.
+  useVstLiveStore.getState().setEditorRequest(entry.id, embedded ? { w: initialRect.w, h: initialRect.h } : null);
   session.client.openEditor(embedded ? { parentHwnd: hwnd, ...initialRect, title: name } : { title: name });
   currentLiveRequest = {
     entry,
@@ -693,6 +763,14 @@ async function openLiveEditor(
       h: Math.round(r.h),
     });
     return true;
+  });
+
+  // The embedded editor's size comes from the session too: the host reports it
+  // when the editor opens and again whenever the plugin resizes its view.
+  setLiveEditorSizeRouter((p) => {
+    if (p !== path) return undefined;
+    if (!embedded) return null;
+    return useVstLiveStore.getState().entries[entry.id]?.editorSize ?? null;
   });
 
   liveEditor = rec;
@@ -1169,7 +1247,8 @@ function chainEntryExists(entryId: string): boolean {
   if (useEffectChainStore.getState().chain.some((e) => e.id === entryId)) return true;
   const ed = useEditorStore.getState();
   if (ed.masterVstChain.some((e) => e.id === entryId)) return true;
-  return ed.tracks.some((t) => (t.fxChain ?? []).some((e) => e.id === entryId));
+  if (ed.tracks.some((t) => t.instrument?.id === entryId || (t.fxChain ?? []).some((e) => e.id === entryId))) return true;
+  return ownedEntry(entryId) !== null;
 }
 
 // A plugin leaves the project by many roads: its row's remove button (Edit or Mix), its track being
@@ -1187,3 +1266,8 @@ useEditorStore.subscribe((state, prevState) => {
   if (state.tracks === prevState.tracks && state.masterVstChain === prevState.masterVstChain) return;
   closeEditorOfRemovedEntry();
 });
+
+/** A registered owner's entries changed (a roll part lost its instrument, or the part went): close the window of one that is gone. */
+export function vstEntryOwnersChanged(): void {
+  closeEditorOfRemovedEntry();
+}

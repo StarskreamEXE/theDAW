@@ -22,7 +22,9 @@ import { useShardIndexStore } from '../../state/shardIndexStore';
 import { useNodefiStore } from '../../state/nodefiStore';
 import { useGenerateParamsStore } from '../../state/generateParamsStore';
 import { useVirtuosoStore } from '../../state/virtuosoStore';
-import { usePianoRollStore, type PianoNote } from '../../state/pianoRollStore';
+import { activeTrackOf, usePianoRollStore } from '../../state/pianoRollStore';
+import { artifactTake } from '../../lib/takeNotes';
+import { importTake } from '../../lib/rollTakes';
 import { useMidiSongBoxRequest } from '../../state/midiSongBoxStore';
 import { useDjSideList } from '../../state/djSideListStore';
 import { useDjSampler } from '../../state/djSamplerStore';
@@ -39,6 +41,7 @@ import { useTrackMenuJobs } from '../../state/trackMenuJobStore';
 import { sendTrackToVj } from '../../state/vjSetBus';
 import { startQueue } from '../../state/playlistQueue';
 import { logError, logInfo, logWarn } from '../../state/logStore';
+import { linkSongTime } from '../../lib/songTimeLink';
 import {
   midiIdToSendable,
   sendAudioToChimera,
@@ -73,6 +76,7 @@ import {
 } from '../../lib/notationClient';
 import { refreshCoverArt } from '../../lib/mediaLibrary';
 import { saveFile } from '../../lib/saveFile';
+import { saveWholeLineage } from '../../lib/lineageFamily';
 import { convertLibraryEntry, entryAudioFileName, entryFileName, loadConvertFormats } from '../../convert/convertClient';
 import { placesApi } from '../../lib/placesClient';
 import { backendHttpBase } from '../../lib/backendBase';
@@ -182,16 +186,14 @@ async function copyText(text: string, what: string): Promise<void> {
   logInfo(SRC, `Copied the ${what}`);
 }
 
-/** Notes in milliseconds on the piano roll's sixteenth-note grid at `bpm`. */
-const toRollNotes = (notes: ArtifactNote[], bpm: number, prefix: string): PianoNote[] => {
-  const stepSec = 60 / bpm / 4;
-  return notes.map((n, i) => ({
-    id: `${prefix}-${i}-${n.start_ms}`,
-    note: n.pitch,
-    step: Math.max(0, Math.round(n.start_ms / 1000 / stepSec)),
-    length: Math.max(1, Math.round((n.end_ms - n.start_ms) / 1000 / stepSec)),
-    velocity: n.velocity,
-  }));
+/**
+ * Notes in milliseconds into the piano roll (lib/rollTakes), at the ticks they
+ * were heard on: never snapped to 16ths, since APPLY is where the roll
+ * quantises. The roll takes the track's tempo with its fraction, so each note
+ * plays at the second it sits at in the track.
+ */
+const importTakeToRoll = (notes: ArtifactNote[], bpm: number, prefix: string): void => {
+  importTake(artifactTake(notes), bpm, prefix);
 };
 
 /** A playlist that flows by key and BPM from the entry, the entry first. */
@@ -262,8 +264,11 @@ async function shardsFor(entryId: string): Promise<number> {
 
 /** The question a row asks before it runs, or null to run at once. */
 function questionFor(row: TrackMenuRow, subject: TrackMenuSubject, ctx: TrackMenuActionContext, title: string): string | null {
-  const rollNotes = usePianoRollStore.getState().notes.length;
-  const replacingRoll = rollNotes > 0 ? `Replace the ${rollNotes} note${rollNotes === 1 ? '' : 's'} in the piano roll` : null;
+  const roll = usePianoRollStore.getState();
+  const rollNotes = roll.notes.length;
+  // The notes go into the part being edited, which a roll of several parts names.
+  const where = roll.tracks.length > 1 ? `the part ${activeTrackOf(roll).name}` : 'the piano roll';
+  const replacingRoll = rollNotes > 0 ? `Replace the ${rollNotes} note${rollNotes === 1 ? '' : 's'} in ${where}` : null;
   switch (row.id) {
     case 'midi-detect':
       return replacingRoll && `${replacingRoll} with the notes detected in "${title}"?`;
@@ -289,7 +294,8 @@ async function runStemKey(
   const entry = requireEntry(subject);
   const stem = ctx.stems.find((s) => s.id === stemId);
   if (!stem) throw new Error('that stem is no longer listed');
-  const audio = stemRowToSendable({ id: stem.id, stem_name: stem.name, parent_title: entry.title });
+  // The stem is the time of the song it was separated from.
+  const audio = stemRowToSendable({ id: stem.id, stem_name: stem.name, parent_title: entry.title, entry_id: entry.id });
   switch (action) {
     case 'edit':
       openCenter('edit');
@@ -372,6 +378,14 @@ async function run(row: TrackMenuRow, subject: TrackMenuSubject, ctx: TrackMenuA
       openCenter('edit');
       await sendAudioToEditor(sendable(subject), row.id === 'edit-new-track' ? 'editor-new-track' : 'editor-first-track');
       return;
+    case 'edit-song-tempo': {
+      // EDIT previews the song's tempo and meter, lined up with its clip, and
+      // applies them on a press (components/audio/SongTempoDialog).
+      const entry = requireEntry(subject);
+      useEditorStore.getState().requestSongTempo({ entryId: entry.id });
+      openCenter('edit');
+      return;
+    }
     case 'edit-stems': {
       const entry = requireEntry(subject);
       const opts = stemOptions(ctx);
@@ -416,6 +430,8 @@ async function run(row: TrackMenuRow, subject: TrackMenuSubject, ctx: TrackMenuA
           // helper the timeline's explode path uses, given a full-length window.
           ...stemClipPlacement({ startSec, durationSec: duration, offsetIntoSource: 0 }, duration, startSec),
           color,
+          // A stem is the time of the entry it was separated from.
+          songTime: linkSongTime(entry.id),
         });
         editor.cachePeaks(clipId, peaks);
       }
@@ -616,10 +632,9 @@ async function run(row: TrackMenuRow, subject: TrackMenuSubject, ctx: TrackMenuA
       const body = (await res.json()) as { notes?: ArtifactNote[] };
       const notes = body.notes ?? [];
       if (notes.length === 0) throw new Error('no notes were detected');
-      const bpm = usePianoRollStore.getState().bpm || 120;
       // importNotes, not placeRecording: a whole track is longer than the
       // roll's default grid, and importNotes fits the grid to the notes.
-      usePianoRollStore.getState().importNotes(toRollNotes(notes, bpm, 'detect'), bpm);
+      importTakeToRoll(notes, usePianoRollStore.getState().bpm || 120, 'detect');
       openDock('midi');
       logInfo(SRC, `Put ${notes.length} notes detected in "${title}" in the piano roll (${usePianoRollStore.getState().totalSteps} steps)`);
       return;
@@ -629,8 +644,7 @@ async function run(row: TrackMenuRow, subject: TrackMenuSubject, ctx: TrackMenuA
       const doc = await fetchVocalArtifact(entry.id);
       if (!doc) throw new Error('it has no vocal melody yet');
       if (doc.notes.length === 0) throw new Error('its vocal melody has no notes');
-      const bpm = doc.timing?.tempo_bpm || usePianoRollStore.getState().bpm || 120;
-      usePianoRollStore.getState().importNotes(toRollNotes(doc.notes, bpm, 'melody'), bpm);
+      importTakeToRoll(doc.notes, doc.timing?.tempo_bpm || usePianoRollStore.getState().bpm || 120, 'melody');
       openDock('midi');
       logInfo(SRC, `Put the ${doc.notes.length} notes of the vocal melody of "${title}" in the piano roll`);
       return;
@@ -880,12 +894,10 @@ async function run(row: TrackMenuRow, subject: TrackMenuSubject, ctx: TrackMenuA
       return;
     }
     case 'save-lineage': {
+      // The whole family, never the lineage window's capped answer; its size
+      // goes to the status bar and the LOG before the Save dialog opens.
       const entry = requireEntry(subject);
-      await saveFile({
-        url: `/api/library/${encodeURIComponent(entry.id)}/lineage?depth=8`,
-        suggestedName: entryFileName(`${entry.title}-lineage`, 'json'),
-        kind: 'lineage-json',
-      });
+      await saveWholeLineage(entry, entryFileName(`${entry.title}-lineage`, 'json'));
       return;
     }
     case 'save-lrc':

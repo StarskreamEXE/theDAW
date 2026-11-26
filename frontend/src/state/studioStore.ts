@@ -16,7 +16,9 @@ import {
 } from './effectChainStore';
 import { useAdvancedEditorSourceStore } from './advancedEditorStore';
 import { getRackEffect, buildEffectChain, ensureChopModule, ensureGranularModule } from '../lib/rackEffects';
+import { ensureHallIrsForChains } from '../lib/hallIrs';
 import { encodeWav } from '../lib/wavEncode';
+import { pairingHeader } from '../lib/pairing';
 
 interface StudioHistoryEntry {
   id: string;
@@ -261,6 +263,10 @@ export const useStudioStore = create<StudioStoreState>()((set, get) => ({
     const form = new FormData();
     form.append('audio', source);
     form.append('plugin_path', pluginPath);
+    // Which plugin inside the file: a .vst3 can hold several, the live host
+    // loads the one the entry names, and theDAW's render host loads the first
+    // one when it is given no name.
+    if (pluginName) form.append('plugin_name', pluginName);
     form.append('params', JSON.stringify(params || {}));
     if (rawState) form.append('raw_state', rawState);
     // Only the 'thedaw' case is sent: absent means the backend's existing
@@ -272,9 +278,13 @@ export const useStudioStore = create<StudioStoreState>()((set, get) => ({
     if (stateHost === 'thedaw') form.append('state_host', 'thedaw');
 
     try {
+      // The pairing header is what lets a device opened from the Mobile Access
+      // share link render VST stages (backend/lib/cross_site.py); it is {} on
+      // this machine's own UI.
       const response = await fetchWithTimeout('/api/vst/process-file', {
         method: 'POST',
         body: form,
+        headers: pairingHeader(),
       });
       if (!response.ok) {
         const detail = await parseErrorText(response);
@@ -384,6 +394,8 @@ export const useStudioStore = create<StudioStoreState>()((set, get) => ({
         if (entries.some((e) => e.effect === 'ares')) {
           try { await ensureGranularModule(offline); } catch { /* falls back to passthrough */ }
         }
+        // A Reverb on a measured hall renders it, not the synthesized room (lib/hallIrs).
+        await ensureHallIrsForChains(offline, [entries]);
         const inGain = offline.createGain();
         buildEffectChain(offline, inGain, offline.destination, entries);
         const src = offline.createBufferSource();

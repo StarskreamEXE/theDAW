@@ -433,9 +433,10 @@ PROVIDER_TOOLS: list[dict[str, Any]] = [
             "name": "editor_set_track",
             "description": (
                 "Update an EDIT track's volume, pan, mute, solo, name, record "
-                "arm, or default MIDI instrument. Freezing is UI-only (there is "
-                "no offline renderer here) — frozen=true is refused with the "
-                "path to the freeze button; frozen=false DOES unfreeze."
+                "arm, or default MIDI instrument and its kind (drums or "
+                "melodic). Freezing is UI-only (there is no offline renderer "
+                "here) — frozen=true is refused with the path to the freeze "
+                "button; frozen=false DOES unfreeze."
             ),
             "parameters": {
                 "type": "object",
@@ -458,8 +459,21 @@ PROVIDER_TOOLS: list[dict[str, Any]] = [
                         "minimum": 0,
                         "maximum": 127,
                         "description": (
-                            "Default General MIDI program for this track's MIDI "
-                            "clips. A clip with its own instrumentProgram wins."
+                            "Default program for this track's MIDI clips: a "
+                            "General MIDI program on a melodic track, a drum kit "
+                            "number (0 = Standard) on a drum track (editorState "
+                            "tracks[].drums). A clip with its own "
+                            "instrumentProgram wins."
+                        ),
+                    },
+                    "drums": {
+                        "type": "boolean",
+                        "description": (
+                            "The kind of instrument_program: true makes this a "
+                            "drum track and reads it as a drum kit, false makes "
+                            "it melodic and reads it as a General MIDI program. "
+                            "Changing the kind clears the clips' own programs. "
+                            "Omit to keep the track's kind."
                         ),
                     },
                     "frozen": {
@@ -581,7 +595,12 @@ PROVIDER_TOOLS: list[dict[str, Any]] = [
                 "properties": {
                     "bpm": {
                         "type": "number",
-                        "description": "Beats per minute, 20-400",
+                        "minimum": 20,
+                        "maximum": 300,
+                        "description": (
+                            "Beats per minute, 20-300 (the app's tempo range); "
+                            "a fraction is kept"
+                        ),
                     },
                 },
                 "required": ["bpm"],
@@ -685,9 +704,13 @@ _SNAP_DIVISIONS = [
     "1/8",
     "1/16",
     "1/32",
+    "1/64",
     "1/4T",
     "1/8T",
     "1/16T",
+    "1/32T",
+    "1/16Q",
+    "1/16S",
     "1/4D",
     "1/8D",
     "1/16D",
@@ -695,13 +718,33 @@ _SNAP_DIVISIONS = [
 _GRID_DIVISIONS = [d for d in _SNAP_DIVISIONS if d != "off"]
 
 _MIDI_ONLY = (
-    " Piano-roll (MIDI) clips only — it edits the note list and re-bounces the "
-    "clip's audio, so the blob every export reads never falls behind the notes."
+    " Piano-roll (MIDI) clips only — it edits the note list, and the piano roll "
+    "opens with the edit. A clip holding rendered audio (or with no instrument "
+    "to play live) is re-rendered; one that plays live renders when exported."
 )
 _LENGTH_WARNING = (
-    " A re-bounce writes the full rendered length, so a previously trimmed clip "
-    "grows back; the result says so when the length moved."
+    " A note edit resets the clip to its whole grid (plus the render's ring-out "
+    "when it renders), so a previously trimmed clip grows back; the result says "
+    "so when the length moved."
 )
+_METER_ITEMS = {
+    "type": "object",
+    "properties": {
+        "bar": {"type": "integer", "minimum": 1},
+        "num": {"type": "integer", "minimum": 1, "maximum": 64},
+        "den": {"type": "integer", "enum": [1, 2, 4, 8, 16, 32]},
+        "groups": {
+            "type": "array",
+            "items": {"type": "integer", "minimum": 1},
+            "description": "Additive grouping that sums to num, e.g. [3, 2, 2]",
+        },
+        "meter": {
+            "type": "string",
+            "description": "The meter as text, e.g. '7/8' or '7/8 3+2+2'",
+        },
+    },
+    "required": ["bar"],
+}
 
 _OVERDRIVE_TOOLS: list[dict[str, Any]] = [
     # ── notes ───────────────────────────────────────────────────────────────
@@ -713,7 +756,7 @@ _OVERDRIVE_TOOLS: list[dict[str, Any]] = [
             "grid": {
                 "type": "string",
                 "enum": _GRID_DIVISIONS,
-                "description": "Grid to snap to. T = triplet, D = dotted.",
+                "description": "Grid to snap to. T = triplet, Q = quintuplet (five in a beat), S = septuplet (seven in a beat), D = dotted.",
             },
             "strength": {
                 "type": "number",
@@ -731,6 +774,23 @@ _OVERDRIVE_TOOLS: list[dict[str, Any]] = [
                 "type": "boolean",
                 "description": "Also snap note ends (lengths). Default false.",
             },
+            "groove": {
+                "type": "string",
+                "description": (
+                    "A feel laid over the grid, in the clip's own meter: straight, "
+                    "swing8:<pct> or swing16:<pct> (the off-8ths or off-16ths of each "
+                    "bar), group8:<pct> or group16:<pct> (the same pairs counted from "
+                    "each of the bar's groups, so 7/8 3+2+2 swings inside each group), "
+                    "inegales:60, ddot:8 or ddot:4; pct is 50-75 (66.7 is a triplet "
+                    "feel). Omit for none."
+                ),
+            },
+            "groove_strength": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": "How far into the groove, 0-1. Default 1.",
+            },
         },
         ["clip_id", "grid"],
     ),
@@ -745,8 +805,11 @@ _OVERDRIVE_TOOLS: list[dict[str, Any]] = [
     ),
     _fn(
         "editor_set_notes",
-        "Replace a MIDI clip's note list wholesale and re-render its audio. The "
-        "list you pass becomes the clip — notes you omit are gone." + _LENGTH_WARNING,
+        "Replace a MIDI clip's note list wholesale; the piano roll opens with "
+        "it, and a clip holding rendered audio (or with no instrument) is "
+        "re-rendered. The list you pass becomes the clip — notes you omit are "
+        "gone. An empty part from editor_create_midi_clip takes its first notes "
+        "here." + _LENGTH_WARNING,
         {
             "clip_id": _CLIP_ID,
             "notes": {
@@ -800,8 +863,10 @@ _OVERDRIVE_TOOLS: list[dict[str, Any]] = [
             "ms": {
                 "type": "number",
                 "description": (
-                    "Milliseconds, converted at the clip's source BPM. This is "
-                    "the unit editor_compare_timing's answer is given in."
+                    "Milliseconds, converted at the clip's source BPM, or at "
+                    "each note's place in the clip's tempo map when it has "
+                    "one. This is the unit editor_compare_timing's answer is "
+                    "given in."
                 ),
             },
             "ticks": {"type": "number", "description": "MIDI ticks at 480 PPQ"},
@@ -898,11 +963,179 @@ _OVERDRIVE_TOOLS: list[dict[str, Any]] = [
         },
         ["clip_id"],
     ),
+    # ── roll parts ─────────────────────────────────────────────────────────
+    _fn(
+        "editor_create_midi_clip",
+        "Make an empty MIDI clip: one part of a score with a General MIDI "
+        "instrument, the arrangement's meters and tempo from the bar it starts "
+        "on, and a length in bars. Without track_id it gets a new track named "
+        "for its instrument. It plays live, so nothing renders. Fill it with "
+        "editor_set_notes or editor_set_roll_part. One undo step.",
+        {
+            "program": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 127,
+                "description": "GM program (0 = Acoustic Grand Piano, 40 = Violin, "
+                "42 = Cello, 56 = Trumpet, 73 = Flute); on a percussion part the kit "
+                "(0 = Standard, 48 = Orchestral). Default: the instrument of the "
+                "track named by track_id; a new melodic part needs one",
+            },
+            "percussion": {
+                "type": "boolean",
+                "description": "A drum part: its new track plays on the drum channel. "
+                "With track_id it must match that track: a drum track holds drum "
+                "parts and a melodic track melodic ones, and a mismatch is refused",
+            },
+            "track_id": {
+                "type": "string",
+                "description": "Put the part on this track (id or name) instead of a "
+                "new one; the track decides whether the part is a drum part",
+            },
+            "track_name": {
+                "type": "string",
+                "description": "The new track's name (default: the instrument's)",
+            },
+            "start_bar": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Arrangement bar the part starts on (default 1)",
+            },
+            "start_sec": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Or the timeline second it starts at",
+            },
+            "bars": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4096,
+                "description": "Length in bars (default 4)",
+            },
+            "label": {"type": "string", "description": "The clip's name"},
+        },
+    ),
+    _fn(
+        "editor_list_roll_parts",
+        "List every MIDI clip as a part: its instrument, track, start bar, "
+        "bars, note count, lanes, and whether it plays live or holds rendered "
+        "audio.",
+        {},
+    ),
+    _fn(
+        "editor_get_roll_part",
+        "Read one MIDI part whole: instrument, tempo and tempo map, meter map "
+        "(1-based bars), pickup, grid length, polymeter lanes, bends, and its own "
+        "notes, each {id, note, step (16ths from the part's start), length, "
+        "velocity, lane?} (the notes the piano roll opens with). Up to 4000 notes "
+        "per read; from_bar/to_bar page through longer parts.",
+        {
+            "clip_id": _CLIP_ID,
+            "from_bar": {"type": "integer", "minimum": 1},
+            "to_bar": {"type": "integer", "minimum": 1},
+        },
+        ["clip_id"],
+    ),
+    _fn(
+        "editor_set_roll_part",
+        "Write a MIDI part back: any of its notes (with lanes), lanes, meter "
+        "map, pickup, length and instrument. Notes passed replace all of them "
+        "([] empties the part). The notes it plays are derived from its notes "
+        "and lanes the way the piano roll's EDIT key does it. One undo step; a "
+        "part holding rendered audio is re-rendered." + _LENGTH_WARNING,
+        {
+            "clip_id": _CLIP_ID,
+            "notes": {
+                "type": "array",
+                "description": "The part's complete note list",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "note": {"type": "integer", "minimum": 0, "maximum": 127},
+                        "step": {
+                            "type": "number",
+                            "minimum": 0,
+                            "description": "Start, in 16ths from the part's start (fractions for tuplets)",
+                        },
+                        "length": {"type": "number", "exclusiveMinimum": 0},
+                        "velocity": {"type": "integer", "minimum": 1, "maximum": 127},
+                        "lane": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Polymeter lane id (default 0, lane A)",
+                        },
+                        "id": {"type": "string"},
+                    },
+                    "required": ["note", "step", "length", "velocity"],
+                },
+            },
+            "lanes": {
+                "type": "array",
+                "description": "The part's polymeter lanes; lane 0 (A) is always kept",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "integer", "minimum": 0},
+                        "name": {"type": "string"},
+                        "cycle_steps": {
+                            "type": "number",
+                            "minimum": 1,
+                            "description": "Loop length in 16ths; leave it out for a lane that does not loop",
+                        },
+                        "span_start": {"type": "number", "minimum": 0},
+                        "span_end": {
+                            "type": "number",
+                            "description": "Where the lane stops; leave it out for the part end",
+                        },
+                        "meter_map": {
+                            "type": "array",
+                            "description": "The lane's own meters, from its bar 1",
+                            "items": _METER_ITEMS,
+                        },
+                        "tuplet": {
+                            "type": "object",
+                            "properties": {
+                                "n": {"type": "integer", "minimum": 1, "maximum": 16},
+                                "m": {"type": "integer", "minimum": 1, "maximum": 16},
+                            },
+                            "required": ["n", "m"],
+                        },
+                    },
+                    "required": ["id"],
+                },
+            },
+            "meter_map": {
+                "type": "array",
+                "description": "The part's meters, bar 1 first (1-based bars)",
+                "items": _METER_ITEMS,
+            },
+            "pickup_steps": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 64,
+                "description": "16ths before the part's bar 1",
+            },
+            "bars": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4096,
+                "description": "The part's length in bars (after the pickup)",
+            },
+            "total_steps": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "description": "Or its length in 16ths",
+            },
+            "program": {"type": "integer", "minimum": 0, "maximum": 127},
+        },
+        ["clip_id"],
+    ),
     _fn(
         "editor_set_clip_instrument",
-        "Point a MIDI clip at a General MIDI program and re-render its audio "
-        "through it. Use this rather than editor_set_clip for instrument "
-        "changes — it re-bounces, so exports match playback." + _LENGTH_WARNING,
+        "Point a MIDI clip at a General MIDI program. It plays live through "
+        "that program, and a clip holding rendered audio is re-rendered through "
+        "it. Use this rather than editor_set_clip for instrument changes, so "
+        "exports match playback." + _LENGTH_WARNING,
         {
             "clip_id": _CLIP_ID,
             "program": {
@@ -924,22 +1157,23 @@ _OVERDRIVE_TOOLS: list[dict[str, Any]] = [
         "editor_detect_tempo.",
         {
             "clip_id": _CLIP_ID,
-            "bpm": {"type": "number", "minimum": 40, "maximum": 240},
+            "bpm": {"type": "number", "minimum": 20, "maximum": 300},
         },
         ["clip_id", "bpm"],
     ),
     _fn(
         "editor_stretch_clip",
-        "Time-stretch a clip. A MIDI clip is re-rendered at the new tempo in "
-        "the browser; an AUDIO clip goes to the backend for a pitch-preserving "
+        "Time-stretch a clip. A MIDI clip takes the new tempo (and is "
+        "re-rendered in the browser when it holds rendered audio or has no "
+        "instrument); an AUDIO clip goes to the backend for a pitch-preserving "
         "stretch (ratio 0.25x-4x). Pass exactly one target. target_bpm needs "
         "the clip's sourceBpm set.",
         {
             "clip_id": _CLIP_ID,
             "target_bpm": {
                 "type": "number",
-                "minimum": 40,
-                "maximum": 240,
+                "minimum": 20,
+                "maximum": 300,
                 "description": "Play the clip as if it were authored at this tempo",
             },
             "target_duration_sec": {
@@ -965,9 +1199,98 @@ _OVERDRIVE_TOOLS: list[dict[str, Any]] = [
         ["clip_id"],
     ),
     _fn(
+        "editor_set_meter_map",
+        "Set the EDIT arrangement's meter map, tempo map, or both, or take "
+        "both from a MIDI clip. Bars are 1-based, as on screen. A map passed "
+        "replaces the whole map; without a bar-1 entry, bar 1 keeps its meter "
+        "(or start tempo). Tempo positions are a bar plus quarter notes into "
+        "it, read against the meter map this call ends with. Clips stay where "
+        "they are in seconds; the grid, snap, editor_seek_bar and bar nudges "
+        "follow the maps. editor_get_meter_map reads both maps back.",
+        {
+            "meter_map": {
+                "type": "array",
+                "description": "Every meter change, bar 1 first. Each item: "
+                "{bar, num, den, groups?} or {bar, meter: '7/8 3+2+2'}",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "bar": {"type": "integer", "minimum": 1},
+                        "num": {"type": "integer", "minimum": 1, "maximum": 64},
+                        "den": {"type": "integer", "enum": [1, 2, 4, 8, 16, 32]},
+                        "groups": {
+                            "type": "array",
+                            "items": {"type": "integer", "minimum": 1},
+                            "description": "Additive grouping that sums to num, e.g. [3, 2, 2]",
+                        },
+                        "meter": {
+                            "type": "string",
+                            "description": "The meter as text, e.g. '7/8' or '7/8 3+2+2'",
+                        },
+                    },
+                    "required": ["bar"],
+                },
+            },
+            "tempo_map": {
+                "type": "array",
+                "description": "Every tempo change and fermata. Each item: "
+                "{bar, beat?, bpm, curve?} or {bar, beat?, fermata: {beats, stretch}}",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "bar": {"type": "integer", "minimum": 1},
+                        "beat": {
+                            "type": "number",
+                            "minimum": 0,
+                            "description": "Quarter notes into the bar (default 0)",
+                        },
+                        "bpm": {"type": "number", "minimum": 20, "maximum": 300},
+                        "curve": {
+                            "type": "string",
+                            "enum": ["step", "linear"],
+                            "description": "step holds the tempo; linear ramps to the next tempo",
+                        },
+                        "fermata": {
+                            "type": "object",
+                            "properties": {
+                                "beats": {"type": "number", "exclusiveMinimum": 0},
+                                "stretch": {
+                                    "type": "number",
+                                    "minimum": 1,
+                                    "maximum": 8,
+                                },
+                            },
+                            "required": ["beats", "stretch"],
+                        },
+                    },
+                    "required": ["bar"],
+                },
+            },
+            "adopt_clip_id": {
+                "type": "string",
+                "description": "A MIDI clip whose tempo and meter the arrangement "
+                "takes from the clip's first step on. Pass it alone.",
+            },
+        },
+    ),
+    _fn(
+        "editor_get_meter_map",
+        "Read the EDIT arrangement's meter map and tempo map: every meter "
+        "change {bar, num, den, groups, label} and every tempo event {bar, "
+        "beat, bpm, curve} or fermata, bars 1-based, plus how many bars the "
+        "clips span. from_bar/to_bar read a range (the meter and tempo in "
+        "force at from_bar come first); up to 2000 entries of each per read. "
+        "editor_get_state lists only the first 64.",
+        {
+            "from_bar": {"type": "integer", "minimum": 1},
+            "to_bar": {"type": "integer", "minimum": 1},
+        },
+    ),
+    _fn(
         "editor_set_time_signature",
-        "Set the project meter. Bars, and therefore editor_seek_bar, are "
-        "counted from it.",
+        "Set bar 1's meter; later meter changes stay. Bars, and therefore "
+        "editor_seek_bar, are counted from the meter map "
+        "(editor_set_meter_map sets the whole map).",
         {
             "num": {
                 "type": "integer",
@@ -1148,6 +1471,43 @@ _OVERDRIVE_TOOLS: list[dict[str, Any]] = [
         },
         ["clip_id"],
     ),
+    _fn(
+        "editor_export_midi",
+        "Write the arrangement's MIDI notes as one type-1 .mid file at 960 PPQ "
+        "and open a Save As for it: one named MIDI track per EDIT track, each "
+        "note where EDIT plays it, each track on its own channel (drum tracks "
+        "on channel 10) with its program, bank and controller changes, and the "
+        "arrangement's tempo changes and time signatures. With no track_ids or "
+        "clip_ids it takes every track as the mix plays them (mute and solo). "
+        "Audio clips hold no notes and are never in it. Changes nothing in the "
+        "arrangement.",
+        {
+            "track_ids": {
+                "type": "array",
+                "items": _TRACK_ID,
+                "description": "Only these tracks (ids or names), mute and solo ignored",
+            },
+            "clip_ids": {
+                "type": "array",
+                "items": _CLIP_ID,
+                "description": "Only these MIDI clips (ids or labels). Not with track_ids.",
+            },
+            "start_sec": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Start of a span of the timeline; the file starts on the bar line at or before it. With end_sec.",
+            },
+            "end_sec": {
+                "type": "number",
+                "minimum": 0,
+                "description": "End of the span; notes that start before it are kept, cut here. With start_sec.",
+            },
+            "name": {
+                "type": "string",
+                "description": "The file's name. Default arrangement.mid.",
+            },
+        },
+    ),
     # ── selection and grid ──────────────────────────────────────────────────
     _fn(
         "editor_select_clips",
@@ -1187,7 +1547,7 @@ _OVERDRIVE_TOOLS: list[dict[str, Any]] = [
     _fn(
         "editor_set_snap",
         "Set the grid that timeline clip edits snap to. 'off' disables "
-        "snapping. T = triplet, D = dotted.",
+        "snapping. T = triplet, Q = quintuplet, S = septuplet, D = dotted.",
         {"snap": {"type": "string", "enum": _SNAP_DIVISIONS}},
         ["snap"],
     ),
@@ -1227,6 +1587,102 @@ _OVERDRIVE_TOOLS: list[dict[str, Any]] = [
         "supported — editor_set_track with frozen=false.",
         {"track_id": _TRACK_ID},
         ["track_id"],
+    ),
+    _fn(
+        "editor_add_symphony_template",
+        "Add the Symphony orchestra template after the arrangement's tracks: "
+        "a folder of sixteen section tracks (strings, woodwinds, harp, brass, "
+        "percussion) on their instruments, panned to their seats, each on its "
+        "section's bus; the five section buses send to one Hall bus whose "
+        "Reverb plays the measured Detmold Konzerthaus, and every track's synth "
+        "reverb send (CC 91) is 0. One undo step; deletes nothing.",
+        {
+            "seating": {
+                "type": "string",
+                "enum": ["american", "european"],
+                "description": (
+                    "american (default): violins together on the left; european: "
+                    "first and second violins facing each other"
+                ),
+            }
+        },
+    ),
+    _fn(
+        "editor_set_track_instrument",
+        "Put one of the user's scanned VST3 instruments in a track's instrument "
+        "slot, switch the slot on or off, or empty it. The track's MIDI then "
+        "plays live through the plugin ahead of its inserts, and every bounce, "
+        "freeze and export prints through it; switched off or empty, it plays "
+        "on EDIT's soundfont synths. One undo step.",
+        {
+            "track_id": _TRACK_ID,
+            "plugin": {
+                "type": "string",
+                "description": (
+                    "A scanned VST3 instrument by its name or its path. The "
+                    "answer lists the scanned instruments when none matches."
+                ),
+            },
+            "enabled": {
+                "type": "boolean",
+                "description": "Switch the slot on or off, keeping its plugin",
+            },
+            "remove": {
+                "type": "boolean",
+                "description": "true empties the slot. Not with plugin.",
+            },
+        },
+        ["track_id"],
+    ),
+    # ── sound banks and tuning ──────────────────────────────────────────────
+    _fn(
+        "editor_list_sound_banks",
+        "The user's sound banks: each bank's id, name, the bank select offset "
+        "it plays at, and its presets (bank, program, name, drum, and the bank "
+        "select a synth and a MIDI file send for it). Changes nothing.",
+        {},
+    ),
+    _fn(
+        "editor_load_sound_bank",
+        "Add a sound bank from an .sf2, .sf3 or .dls file on this machine. The "
+        "app stores a copy, gives it a bank select range of its own, and every "
+        "instrument picker and synth lists its presets at once.",
+        {
+            "path": {
+                "type": "string",
+                "description": "The bank file's full path on this machine",
+            }
+        },
+        ["path"],
+    ),
+    _fn(
+        "editor_set_tuning",
+        "Set the project tuning: A4's pitch, the temperament and the pitch "
+        "class it is laid from. Every live synth, render and MIDI export "
+        "follows it, and the project file keeps it. A Scala scale is imported "
+        "from its file in EDIT's tuning panel.",
+        {
+            "reference_hz": {
+                "type": "number",
+                "minimum": 380,
+                "maximum": 480,
+                "description": "A4 in Hz: 415 Baroque, 430 Classical, 440 modern, 442 orchestral",
+            },
+            "temperament": {
+                "type": "string",
+                "enum": [
+                    "equal",
+                    "meantone",
+                    "werckmeister3",
+                    "kirnberger3",
+                    "vallotti",
+                ],
+            },
+            "root": {
+                "type": "string",
+                "description": "The temperament's root: a note name ('C', 'F#', 'Bb') or 0-11",
+            },
+        },
     ),
     # ── analysis ────────────────────────────────────────────────────────────
     _fn(
@@ -1319,12 +1775,19 @@ _OVERDRIVE_TOOLS: list[dict[str, Any]] = [
         {
             "kind": {
                 "type": "string",
-                "enum": ["trackVolume", "trackPan", "trackFx", "masterFx"],
-                "description": "What is being automated",
+                "enum": [
+                    "trackVolume",
+                    "trackPan",
+                    "trackFx",
+                    "masterFx",
+                    "trackMidiCc",
+                ],
+                "description": "What is being automated; trackMidiCc is a MIDI "
+                "track's controller (0-127) on every channel its MIDI plays on",
             },
             "track_id": {
                 **_TRACK_ID,
-                "description": "Required for trackVolume / trackPan / trackFx",
+                "description": "Required for trackVolume / trackPan / trackFx / trackMidiCc",
             },
             "entry_id": {
                 "type": "string",
@@ -1332,7 +1795,9 @@ _OVERDRIVE_TOOLS: list[dict[str, Any]] = [
             },
             "param_key": {
                 "type": "string",
-                "description": "Numeric parameter on that FX entry, required for trackFx / masterFx",
+                "description": "Numeric parameter on that FX entry, required for "
+                "trackFx / masterFx; for trackMidiCc the controller number: 1, 7, "
+                "10, 11, 64, 74 or 91",
             },
         },
         ["kind"],
@@ -1350,7 +1815,13 @@ _OVERDRIVE_TOOLS: list[dict[str, Any]] = [
             },
             "kind": {
                 "type": "string",
-                "enum": ["trackVolume", "trackPan", "trackFx", "masterFx"],
+                "enum": [
+                    "trackVolume",
+                    "trackPan",
+                    "trackFx",
+                    "masterFx",
+                    "trackMidiCc",
+                ],
             },
             "track_id": _TRACK_ID,
             "entry_id": {"type": "string"},
@@ -1448,6 +1919,350 @@ _OVERDRIVE_TOOLS: list[dict[str, Any]] = [
 ]
 
 PROVIDER_TOOLS.extend(_OVERDRIVE_TOOLS)
+
+
+# ---------------------------------------------------------------------------
+# Composer and score tools: the piano roll's COMPOSE backends
+# (backend/modules/composer) and score import / the music21 corpus
+# (backend/modules/notation).
+#
+# Executed in the browser by ``frontend/src/orb-kit/composerTools.ts``, which
+# builds each request with the COMPOSE panel's own model and writes into the
+# piano roll the way the panel does. Enums and limits are the composer
+# router's Pydantic ones; ``tests/test_assistant_composer_tools.py`` reads
+# them back from router.py and spec.py so the two cannot drift.
+# ---------------------------------------------------------------------------
+_KEY = {
+    "type": "string",
+    "description": "Tonic: 'C', 'F#', 'Bb'. A lowercase letter with no mode is minor",
+}
+_KEY_MODE = {"type": "string", "enum": ["major", "minor"]}
+_MODAL_MODE = {
+    "type": "string",
+    "enum": [
+        "major",
+        "minor",
+        "ionian",
+        "dorian",
+        "phrygian",
+        "lydian",
+        "mixolydian",
+        "aeolian",
+    ],
+}
+_SEED = {
+    "type": "integer",
+    "minimum": 0,
+    "description": "Same seed, same answer; change it for another",
+}
+_ROLL_PART = (
+    "A piano-roll part by name (case-insensitive) or id; 'active' for the part "
+    "being edited"
+)
+
+_COMPOSER_TOOLS: list[dict[str, Any]] = [
+    _fn(
+        "composer_plan",
+        "Plan a roman-numeral phrase in a key and voice it in four parts "
+        "(soprano, alto, tenor, bass) with no voice-leading faults, on the piano "
+        "roll's meter, optionally in a composer's style (ids from "
+        "composer_styles). Writes the four parts into the MIDI tab's piano roll "
+        "unless write is false: an empty roll becomes the four parts; otherwise "
+        "parts with those names are replaced and the rest kept. Answers with the "
+        "chords (bar, beat, figure, key). A phrase that cannot be planned is "
+        "refused with the reason.",
+        {
+            "key": _KEY,
+            "mode": _KEY_MODE,
+            "bars": {"type": "integer", "minimum": 2, "maximum": 64},
+            "cadence": {
+                "type": "string",
+                "enum": [
+                    "authentic_perfect",
+                    "authentic_imperfect",
+                    "half",
+                    "plagal",
+                    "deceptive",
+                    "phrygian_half",
+                ],
+                "description": "Default: perfect authentic, or drawn from the style",
+            },
+            "harmonic_rhythm": {
+                "type": "string",
+                "enum": ["pulse", "bar", "style"],
+                "description": "A chord on every pulse, one a bar, or the style's "
+                "rate ('style' needs a style)",
+            },
+            "style": {
+                "type": "string",
+                "description": "A style id from composer_styles, e.g. 'bach'",
+            },
+            "include": {
+                "type": "array",
+                "items": {
+                    "type": "string",
+                    "enum": [
+                        "seventh",
+                        "applied",
+                        "neapolitan",
+                        "italian",
+                        "french",
+                        "german",
+                    ],
+                },
+                "description": "Chromatic and seventh chords to put in",
+            },
+            "modulate_to": {
+                "type": "string",
+                "description": "A closely related key to modulate to through a "
+                "pivot chord",
+            },
+            "seed": _SEED,
+            "write": {
+                "type": "boolean",
+                "description": "Write the parts into the piano roll (default true)",
+            },
+        },
+    ),
+    _fn(
+        "composer_check",
+        "Check every piano-roll part that has notes for voice-leading faults: "
+        "parallel and hidden fifths and octaves, crossing, overlap, spacing, "
+        "range, unresolved leading tones and sevenths. Answers with the count "
+        "by rule and each flag's bar, beat, parts and message.",
+        {
+            "key": {
+                "type": "string",
+                "description": "Read the harmony in this key (a tonic, as in "
+                "composer_plan)",
+            },
+            "mode": _KEY_MODE,
+        },
+    ),
+    _fn(
+        "composer_form",
+        "Plan a whole form: its movements and sections with their roles, keys, "
+        "bars and tempi. With realize true, every section is voiced in four "
+        "parts and one movement is written into the piano roll, REPLACING its "
+        "parts (undo brings them back), with the movement's meter map, tempo "
+        "map and a marker at each section. A symphony is four movements that "
+        "keep their own meters and tempi.",
+        {
+            "form": {
+                "type": "string",
+                "enum": [
+                    "sonata",
+                    "rondo",
+                    "theme_and_variations",
+                    "minuet_and_trio",
+                    "scherzo",
+                    "symphony",
+                ],
+            },
+            "key": _KEY,
+            "mode": _KEY_MODE,
+            "bars": {
+                "type": "integer",
+                "minimum": 16,
+                "maximum": 800,
+                "description": "Bars in all (default: the form's own). A single "
+                "form at most 400; a symphony's four movements share up to 800",
+            },
+            "tempo": {
+                "type": "number",
+                "minimum": 20,
+                "maximum": 300,
+                "description": "Quarter notes a minute (single forms only)",
+            },
+            "meter": {
+                "type": "string",
+                "description": "A single form's meter, e.g. '3/4' or '6/8'",
+            },
+            "rondo": {"type": "string", "enum": ["ABACA", "ABACABA"]},
+            "variations": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 12,
+                "description": "Theme and variations: how many",
+            },
+            "seed": _SEED,
+            "realize": {
+                "type": "boolean",
+                "description": "Voice it and write a movement into the roll "
+                "(default false: plan only)",
+            },
+            "movement": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4,
+                "description": "Which movement realize writes (default 1)",
+            },
+        },
+        ["form"],
+    ),
+    _fn(
+        "composer_species",
+        "Write species counterpoint (first to fifth) above or below a cantus "
+        "firmus with no rule broken, and put the line and its cantus into the "
+        "piano roll as two parts. The cantus is one of Fux's (preset) or a "
+        "roll part's notes, one a bar (cantus_part, at most 32 notes).",
+        {
+            "species": {"type": "integer", "enum": [1, 2, 3, 4, 5]},
+            "position": {"type": "string", "enum": ["above", "below"]},
+            "preset": {
+                "type": "string",
+                "enum": [
+                    "fux_dorian",
+                    "fux_phrygian",
+                    "fux_mixolydian",
+                    "fux_aeolian",
+                    "fux_ionian",
+                ],
+                "description": "One of Fux's cantus firmi (default fux_dorian)",
+            },
+            "cantus_part": {"type": "string", "description": _ROLL_PART},
+            "key": {
+                "type": "string",
+                "description": "With cantus_part: 'D' or 'D dorian'; default read "
+                "from the cantus",
+            },
+            "mode": _MODAL_MODE,
+            "invertible": {
+                "type": "integer",
+                "enum": [8, 10, 12],
+                "description": "Accept only a line that also inverts at the "
+                "octave, tenth or twelfth",
+            },
+            "seed": _SEED,
+        },
+    ),
+    _fn(
+        "composer_canon",
+        "Write a two-voice canon at an interval and a lag, closed with a "
+        "cadence, into the piano roll as the parts Leader and Follower.",
+        {
+            "key": _KEY,
+            "mode": _MODAL_MODE,
+            "interval": {
+                "type": "integer",
+                "minimum": -15,
+                "maximum": 15,
+                "description": "The follower's generic interval: 1 unison, 5 a "
+                "fifth above, 8 an octave above, -4 a fourth below (never 0 or -1)",
+            },
+            "lag_beats": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 16,
+                "description": "How many quarter notes the follower comes in "
+                "after the leader",
+            },
+            "bars": {
+                "type": "integer",
+                "minimum": 4,
+                "maximum": 32,
+                "description": "At least ceil((lag_beats + 1) / 4) + 2",
+            },
+            "transposition": {
+                "type": "string",
+                "enum": ["diatonic", "real"],
+                "description": "Stay in the key, or move by the exact interval",
+            },
+            "rhythm": {"type": "string", "enum": ["mixed", "halves", "quarters"]},
+            "seed": _SEED,
+        },
+    ),
+    _fn(
+        "composer_fugue",
+        "Write a fugue exposition (subject, tonal or real answer, "
+        "countersubject, episodes) with its stretto search, into the piano roll "
+        "one part a voice. The subject is written for you, or taken from a roll "
+        "part (subject_part, 2 to 32 notes, at most four bars).",
+        {
+            "key": _KEY,
+            "mode": _MODAL_MODE,
+            "voices": {"type": "integer", "enum": [2, 3, 4]},
+            "subject_part": {"type": "string", "description": _ROLL_PART},
+            "subject_start": {
+                "type": "string",
+                "enum": ["tonic", "dominant"],
+                "description": "Where a written subject starts",
+            },
+            "episodes": {"type": "integer", "enum": [0, 1, 2]},
+            "countersubject": {"type": "boolean"},
+            "seed": _SEED,
+        },
+    ),
+    _fn(
+        "composer_styles",
+        "List the composer style profiles: id, name, era, and whether each was "
+        "measured from scores or authored from textbook facts.",
+    ),
+    _fn(
+        "composer_profile",
+        "A style profile's numbers: top chords by mode, cadences, harmonic "
+        "rhythm. Count one from music21 corpus pieces (ids from "
+        "notation_corpus_search) or a library composition's score (entry_id), "
+        "or show a shipped style (style). Give exactly one of the three.",
+        {
+            "corpus": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 1,
+                "maxItems": 40,
+            },
+            "entry_id": {"type": "string"},
+            "style": {
+                "type": "string",
+                "description": "A style id from composer_styles",
+            },
+            "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9_-]{1,40}$",
+                "description": "The new profile's id",
+            },
+            "name": {"type": "string", "maxLength": 80},
+            "max_bars": {"type": "integer", "minimum": 4, "maximum": 400},
+        },
+    ),
+    _fn(
+        "notation_import",
+        "Import a score written as text (MusicXML, ABC or Humdrum **kern) as a "
+        "library composition with a MusicXML sheet for the SCORE tab, and with "
+        "into_roll true open it in the piano roll too, one part per staff.",
+        {
+            "filename": {
+                "type": "string",
+                "description": "Ends in .musicxml, .xml, .abc or .krn; names the entry",
+            },
+            "content": {"type": "string", "description": "The score file's text"},
+            "into_roll": {"type": "boolean"},
+        },
+        ["filename", "content"],
+    ),
+    _fn(
+        "notation_corpus_search",
+        "Search the music21 corpus by composer, title or movement. Each result "
+        "has the id notation_corpus_open and composer_profile take.",
+        {
+            "query": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+        },
+        ["query"],
+    ),
+    _fn(
+        "notation_corpus_open",
+        "Import one music21 corpus piece as a library composition, and with "
+        "into_roll true open it in the piano roll too.",
+        {
+            "id": {"type": "string", "description": "From notation_corpus_search"},
+            "into_roll": {"type": "boolean"},
+        },
+        ["id"],
+    ),
+]
+
+PROVIDER_TOOLS.extend(_COMPOSER_TOOLS)
 
 
 # ---------------------------------------------------------------------------

@@ -35,6 +35,9 @@ const TOOL_TIERS: Record<string, ToolTier> = {
   // have to undo, so they run without a card. Measuring a clip is read-only
   // even though it costs a backend round trip.
   editor_get_notes:  'T0_silent',
+  editor_list_roll_parts:'T0_silent',
+  editor_get_roll_part:'T0_silent',
+  editor_get_meter_map:'T0_silent',
   editor_select_clips:'T0_silent',
   editor_select_range:'T0_silent',
   editor_select_notes:'T0_silent',
@@ -46,7 +49,15 @@ const TOOL_TIERS: Record<string, ToolTier> = {
   editor_detect_tempo:'T0_silent',
   editor_compare_timing:'T0_silent',
   editor_get_waveform_peaks:'T0_silent',
+  // Lists the user's sound banks and their presets; changes nothing.
+  editor_list_sound_banks:'T0_silent',
   dj_get_state:      'T0_silent',
+  // The composer's reads: a check, the style list, a profile's numbers and a
+  // corpus search compute or look things up and change nothing in the app.
+  composer_check:    'T0_silent',
+  composer_styles:   'T0_silent',
+  composer_profile:  'T0_silent',
+  notation_corpus_search:'T0_silent',
 
   // -- T1_inform: parameter mutations (show receipt) --------------------------
   set_prompt:        'T1_inform',
@@ -76,6 +87,8 @@ const TOOL_TIERS: Record<string, ToolTier> = {
   // takes it back in one step. That is what makes a receipt enough.
   editor_quantize_clip:'T1_inform',
   editor_set_notes:  'T1_inform',
+  editor_create_midi_clip:'T1_inform',
+  editor_set_roll_part:'T1_inform',
   editor_nudge_notes:'T1_inform',
   editor_transpose_clip:'T1_inform',
   editor_scale_velocity:'T1_inform',
@@ -86,6 +99,7 @@ const TOOL_TIERS: Record<string, ToolTier> = {
   editor_set_clip_source_bpm:'T1_inform',
   editor_stretch_clip:'T1_inform',
   editor_set_time_signature:'T1_inform',
+  editor_set_meter_map:'T1_inform',
   editor_nudge_clip: 'T1_inform',
   editor_set_clip:   'T1_inform',
   editor_trim_clip:  'T1_inform',
@@ -94,9 +108,18 @@ const TOOL_TIERS: Record<string, ToolTier> = {
   editor_reverse_clip:'T1_inform',
   editor_normalize_clip:'T1_inform',
   editor_bounce_clip:'T1_inform',
+  // Writes a file and changes nothing in the arrangement; the Save As it opens is the confirmation.
+  editor_export_midi:'T1_inform',
   editor_set_snap:   'T1_inform',
   editor_set_tool:   'T1_inform',
   editor_duplicate_track:'T1_inform',
+  // Adds tracks and buses and deletes nothing, as one undo step.
+  editor_add_symphony_template:'T1_inform',
+  // One undo step each; the slot and the tuning are set back the same way.
+  editor_set_track_instrument:'T1_inform',
+  editor_set_tuning: 'T1_inform',
+  // Adds a bank to the list; removing it is one click in the Banks dialog.
+  editor_load_sound_bank:'T1_inform',
   editor_rename_marker:'T1_inform',
   editor_add_automation_lane:'T1_inform',
   editor_set_automation_points:'T1_inform',
@@ -110,6 +133,16 @@ const TOOL_TIERS: Record<string, ToolTier> = {
   dj_automix:        'T1_inform',
   dj_transition_now: 'T1_inform',
   dj_set_next:       'T1_inform',
+  // The composer writes parts into the piano roll through the roll's own
+  // actions, so its undo takes each write back; the score tools add a library
+  // composition and delete nothing.
+  composer_plan:     'T1_inform',
+  composer_form:     'T1_inform',
+  composer_species:  'T1_inform',
+  composer_canon:    'T1_inform',
+  composer_fugue:    'T1_inform',
+  notation_import:   'T1_inform',
+  notation_corpus_open:'T1_inform',
 
   // -- T2_confirm: expensive / irreversible (require approval) ----------------
   // The backend emits 'generate' / 'abort'; the long names are kept as aliases.
@@ -235,6 +268,20 @@ export function describeToolCall(toolName: string, args: Record<string, unknown>
       return 'Set the loop region'
     case 'editor_add_marker':
       return `Add marker at ${args.seconds}s`
+    case 'editor_set_track_instrument':
+      return args.remove
+        ? `Empty the VST3 instrument slot of track ${args.track_id ?? ''}`
+        : args.plugin
+          ? `Play track ${args.track_id ?? ''} through ${truncateString(String(args.plugin), 40)}`
+          : `Switch the instrument of track ${args.track_id ?? ''} ${args.enabled === false ? 'off' : 'on'}`
+    case 'editor_list_sound_banks':
+      return 'List your sound banks and their presets'
+    case 'editor_load_sound_bank':
+      return `Add the sound bank ${truncateString(String(args.path ?? ''), 60)}`
+    case 'editor_set_tuning':
+      return `Set the project tuning${args.reference_hz != null ? ` to A = ${args.reference_hz} Hz` : ''}${args.temperament ? `, ${args.temperament}` : ''}${args.root != null ? ` on ${args.root}` : ''}`
+    case 'editor_add_symphony_template':
+      return `Add the symphony orchestra template (${args.seating === 'european' ? 'European' : 'American'} seating): sixteen section tracks, five section buses and a hall`
 
     // -- the T2 editor tools --------------------------------------------------
     // These are the ones a user has to approve, so each says what it DESTROYS,
@@ -252,6 +299,32 @@ export function describeToolCall(toolName: string, args: Record<string, unknown>
       return `Reorder ${Array.isArray(args.track_ids) ? args.track_ids.length : 0} track(s)`
     case 'editor_freeze_track':
       return `Freeze track ${args.track_id ?? ''} (not available from the assistant)`
+
+    // -- composer_* and notation_* ---------------------------------------------
+    case 'composer_plan':
+      return `Write a ${args.bars ?? 8}-bar four-part phrase in ${args.key ?? 'C'} ${args.mode ?? 'major'}${args.style ? ` in the style of ${args.style}` : ''} into the piano roll`
+    case 'composer_check':
+      return 'Check the piano roll’s parts for voice-leading faults'
+    case 'composer_form':
+      return args.realize
+        ? `Realize movement ${args.movement ?? 1} of a ${String(args.form ?? 'sonata').replace(/_/g, ' ')} into the piano roll (replaces its parts)`
+        : `Plan a ${String(args.form ?? 'sonata').replace(/_/g, ' ')} in ${args.key ?? 'C'}`
+    case 'composer_species':
+      return `Write species ${args.species ?? 1} counterpoint into the piano roll`
+    case 'composer_canon':
+      return `Write a ${args.bars ?? 8}-bar canon in ${args.key ?? 'C'} into the piano roll`
+    case 'composer_fugue':
+      return `Write a ${args.voices ?? 3}-voice fugue exposition in ${args.key ?? 'C'} into the piano roll`
+    case 'composer_styles':
+      return 'List the composer style profiles'
+    case 'composer_profile':
+      return args.style ? `Show the ${args.style} style profile` : 'Count a style profile from scores'
+    case 'notation_import':
+      return `Import the score ${truncateString(String(args.filename ?? ''), 40)} into the library`
+    case 'notation_corpus_search':
+      return `Search the music21 corpus for "${truncateString(String(args.query ?? ''), 40)}"`
+    case 'notation_corpus_open':
+      return `Open corpus piece ${args.id ?? ''} as a library composition`
 
     // -- T2_confirm -----------------------------------------------------------
     case 'generate':

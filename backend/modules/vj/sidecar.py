@@ -60,6 +60,7 @@ from pathlib import Path
 from threading import Lock
 from typing import IO, Iterator, Optional
 from backend.lib import paths
+from backend.lib.fswalk import walk_files
 from backend.lib.launch_token import child_env
 
 log = logging.getLogger(__name__)
@@ -108,6 +109,23 @@ NPM_INSTALL_TIMEOUT_SEC = 600.0
 # are diagnosable; previously it went to DEVNULL and a server that died before
 # ready reported only "exited (rc=1)" with no cause anywhere.
 SIDECAR_LOG_PATH = paths.data_path("logs", "vj-sidecar.log")
+
+
+def _npm_install_env() -> dict[str, str]:
+    """The environment ``npm install`` runs in for the VJ checkout.
+
+    sharp, a VJ-9000 dependency, skips its prebuilt binary and builds from
+    source whenever pkg-config finds a system libvips, which a Linux desktop
+    often has. That build stops at a missing node-addon-api and fails the whole
+    install (gantasmo/theDAW-Pinokio#5). SHARP_IGNORE_GLOBAL_LIBVIPS makes
+    sharp skip the search and take the prebuilt binary; the Pinokio launcher
+    sets it for its own VJ install. Someone who set SHARP_FORCE_GLOBAL_LIBVIPS
+    asked for the system library, and sharp reads IGNORE first, so nothing is
+    added then."""
+    env = child_env()
+    if not env.get("SHARP_FORCE_GLOBAL_LIBVIPS"):
+        env.setdefault("SHARP_IGNORE_GLOBAL_LIBVIPS", "1")
+    return env
 
 
 @contextmanager
@@ -323,7 +341,7 @@ def _newest_source_mtime(root: Path) -> float:
     for name in _SOURCE_DIRS:
         d = root / name
         if d.is_dir():
-            for p in d.rglob("*"):
+            for p in walk_files(d):
                 if p.is_file():
                     newest = max(newest, p.stat().st_mtime)
     return newest
@@ -756,7 +774,7 @@ def ensure_running(*, wait_for_ready: bool = True) -> str:
                             stderr=subprocess.STDOUT,
                             shell=False,
                             timeout=NPM_INSTALL_TIMEOUT_SEC,
-                            env=child_env(),
+                            env=_npm_install_env(),
                         )
                 except FileNotFoundError as e:
                     raise RuntimeError(
@@ -808,7 +826,7 @@ def ensure_running(*, wait_for_ready: bool = True) -> str:
                 # of vanishing into DEVNULL.
                 creationflags = 0
                 if sys.platform == "win32":
-                    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
+                    creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                 with _sidecar_log_handle() as spawn_out:
                     _proc = subprocess.Popen(
                         cmd,

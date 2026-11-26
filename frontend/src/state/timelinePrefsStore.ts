@@ -12,7 +12,8 @@
  * alpha in [0, 1]; `barWidthPx` is the bar-line width in local CSS px.
  */
 import { create } from 'zustand';
-import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
+import { persist } from 'zustand/middleware';
+import { persistStorage } from './persistStorage';
 
 /** Identical to `WheelProfileId` in lib/timeline/viewport.ts. */
 export type WheelProfileId = 'thedaw' | 'reaper';
@@ -73,6 +74,8 @@ export interface TimelinePrefsState {
   grid: GridStyle;
   /** Pinned master row visibility (view-only pref). */
   showMasterTrack: boolean;
+  /** Volume line drawn over each track lane (view-only pref). */
+  showVolumeLine: boolean;
   setWheelProfile(id: WheelProfileId): void;
   setFineZoomSpeed(v: number): void;
   setCoarseZoomSpeed(v: number): void;
@@ -84,6 +87,7 @@ export interface TimelinePrefsState {
   setGrid(patch: Partial<GridStyle>): void;
   setGridVisible(v: boolean): void;
   setShowMasterTrack(v: boolean): void;
+  setShowVolumeLine(v: boolean): void;
   /** Every field back to its default. */
   reset(): void;
 }
@@ -91,6 +95,7 @@ export interface TimelinePrefsState {
 type PrefsData = Pick<
   TimelinePrefsState,
   'wheelProfile' | 'fineZoomSpeed' | 'coarseZoomSpeed' | 'clickProfile' | 'gridPreset' | 'grid' | 'showMasterTrack'
+  | 'showVolumeLine'
 >;
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
@@ -115,6 +120,7 @@ function defaultData(): PrefsData {
     gridPreset: DEFAULT_GRID_PRESET,
     grid: { visible: true, ...GRID_PRESETS.normal },
     showMasterTrack: true,
+    showVolumeLine: true,
   };
 }
 
@@ -153,28 +159,8 @@ export function sanitizeTimelinePrefs<S extends PrefsData>(persisted: unknown, c
     gridPreset: oneOf(ALL_PRESETS, p.gridPreset) ? p.gridPreset : d.gridPreset,
     grid: patchGrid(d.grid, isRecord(p.grid) ? p.grid : {}),
     showMasterTrack: typeof p.showMasterTrack === 'boolean' ? p.showMasterTrack : d.showMasterTrack,
+    showVolumeLine: typeof p.showVolumeLine === 'boolean' ? p.showVolumeLine : d.showVolumeLine,
   };
-}
-
-// Node (tests) and locked-down browsers have no usable localStorage; fall back
-// to an in-memory map so the store still works and persist never warns.
-const memory = new Map<string, string>();
-const memoryStorage: StateStorage = {
-  getItem: (k) => memory.get(k) ?? null,
-  setItem: (k, v) => {
-    memory.set(k, v);
-  },
-  removeItem: (k) => {
-    memory.delete(k);
-  },
-};
-function backend(): StateStorage {
-  try {
-    if (typeof localStorage !== 'undefined' && localStorage) return localStorage;
-  } catch {
-    /* access denied (sandboxed iframe, privacy mode) */
-  }
-  return memoryStorage;
 }
 
 export const useTimelinePrefs = create<TimelinePrefsState>()(
@@ -211,12 +197,15 @@ export const useTimelinePrefs = create<TimelinePrefsState>()(
       setShowMasterTrack: (v) => {
         if (typeof v === 'boolean') set({ showMasterTrack: v });
       },
+      setShowVolumeLine: (v) => {
+        if (typeof v === 'boolean') set({ showVolumeLine: v });
+      },
       reset: () => set(defaultData()),
     }),
     {
       name: 'thedaw.timelineprefs.v1',
       version: 1,
-      storage: createJSONStorage(backend),
+      storage: persistStorage(),
       partialize: (s): PrefsData => ({
         wheelProfile: s.wheelProfile,
         fineZoomSpeed: s.fineZoomSpeed,
@@ -225,6 +214,7 @@ export const useTimelinePrefs = create<TimelinePrefsState>()(
         gridPreset: s.gridPreset,
         grid: s.grid,
         showMasterTrack: s.showMasterTrack,
+        showVolumeLine: s.showVolumeLine,
       }),
       merge: (persisted, current) => sanitizeTimelinePrefs(persisted, current),
       migrate: (persisted) => sanitizeTimelinePrefs(persisted, defaultData()),

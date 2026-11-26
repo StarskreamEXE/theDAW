@@ -84,7 +84,7 @@ from backend.lib.known_paths import is_remote_or_device_path  # noqa: E402
 # Windows. Elsewhere they are inert characters in a filename: nothing resolves
 # them, nothing reaches a network through them, and a 404 is the right answer,
 # so these cases have nothing to assert off Windows.
-_WINDOWS_ONLY = pytest.mark.skipif(
+_WINDOWS_ONLY = pytest.mark.skipif(  # portability: NT path spellings are inert file names elsewhere
     sys.platform != "win32",
     reason="backslash path spellings and NT object-manager prefixes are Windows-only",
 )
@@ -110,6 +110,17 @@ def vst3_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root.mkdir()
     monkeypatch.setattr(scanner, "_default_vst3_dirs", lambda: [root])
     monkeypatch.setattr(path_policy, "allowed_roots", lambda: [root.resolve()])
+    # A /scan call saves the scan cache. Unpatched, that is
+    # backend/modules/vst/vst3_scan_cache.json in the tree running the suite,
+    # and a run in the app's own tree replaced the user's real cache (every
+    # probed plugin name and category) with this empty tmp root's.
+    cache = tmp_path / "vst3_scan_cache.json"
+    monkeypatch.setattr(scanner, "_cache_path", lambda: cache)
+    # The editor routes save each plugin's window rect and size under
+    # data/vst_presets, the same folder as the user's plugin state; left
+    # unpatched, the loopback /editor-rect tests wrote Ozone11_*.rect.json
+    # into the checkout running the suite.
+    monkeypatch.setattr(vst_router, "_PRESET_DIR", tmp_path / "vst_presets")
     return root
 
 
@@ -1169,6 +1180,23 @@ def test_scan_from_loopback_is_accepted(client: TestClient, vst3_root: Path) -> 
     assert response.status_code == 200, response.text
 
 
+def test_a_scan_in_this_suite_never_writes_the_apps_own_scan_cache(
+    client: TestClient, vst3_root: Path, tmp_path: Path
+) -> None:
+    """The sequence a developer runs: the app has scanned (its cache sits
+    beside scanner.py), then the suite runs a /scan. The suite's scan must
+    land in its own tmp cache and leave the app's cache as it was."""
+    real = Path(scanner.__file__).parent / scanner._CACHE_FILENAME
+    before = real.stat().st_mtime_ns if real.exists() else None
+
+    response = client.get("/api/vst/scan?enrich=false")
+
+    assert response.status_code == 200, response.text
+    after = real.stat().st_mtime_ns if real.exists() else None
+    assert after == before, "the suite rewrote backend/modules/vst's scan cache"
+    assert (tmp_path / "vst3_scan_cache.json").is_file()
+
+
 def test_scan_custom_from_a_lan_caller_is_403(
     manager, vst3_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1290,11 +1318,16 @@ def test_root_contains_is_public_and_case_insensitive_on_this_platform(
 
 
 def _make_junction(link: Path, target: Path) -> bool:
-    """``mklink /J`` under ``cmd``; returns False (skip the test) when
-    junction creation is unavailable on this machine/user account rather
+    """A directory link the way users make one: ``mklink /J`` under ``cmd`` on
+    Windows, a directory symlink elsewhere. Returns False (skip the test) when
+    the link cannot be made on this machine/user account/filesystem rather
     than failing the whole suite over an environment gap."""
     if sys.platform != "win32":
-        return False
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            return False
+        return link.is_dir()
     result = subprocess.run(
         ["cmd", "/c", "mklink", "/J", str(link), str(target)],
         capture_output=True,

@@ -8,6 +8,7 @@ import {
     type AssistantReferenceContext,
 } from '../state/assistantReferenceStore';
 import { FEATURES } from '../onboarding/featureRegistry';
+import { editBeatToBarPos, editMeterLabel } from '../lib/editTimeMap';
 
 export type EditorClipKind = 'midi' | 'audio';
 export type EditorTrackKind = 'midi' | 'audio' | 'mixed' | 'empty';
@@ -15,12 +16,16 @@ export type EditorTrackKind = 'midi' | 'audio' | 'mixed' | 'empty';
 export type EditorSummary = {
     trackCount: number;
     clipCount: number;
-    /** Clips whose sourceKind is 'piano-roll' — editable MIDI, pre-rendered to audio for playback. */
+    /** Clips whose sourceKind is 'piano-roll' — editable MIDI. One with an instrument plays live on EDIT's synths and renders when an export needs it; one without plays its rendered audio. */
     midiClipCount: number;
     audioClipCount: number;
     bpm: number;
-    /** Project meter. Bars — and therefore editor_seek_bar — are counted from it. */
+    /** Bar 1's meter. Bars — and therefore editor_seek_bar — are counted from `meterMap`. */
     timeSignature: { num: number; den: number };
+    /** The arrangement's meter changes, 1-based bars ("7/8 3+2+2" labels), the first 64. Set with editor_set_meter_map; editor_get_meter_map reads them all. */
+    meterMap: Array<{ bar: number; meter: string }>;
+    /** The arrangement's tempo events: 1-based bar, quarter notes into it, bpm, "linear" on a ramp, or a fermata. */
+    tempoMap: Array<{ bar: number; beat: number; bpm?: number; curve?: 'linear'; fermata?: { beats: number; stretch: number } }>;
     /** Grid division clip edits snap to ('off' | '1/4' | '1/8' | '1/16' | …). */
     snap: string;
     /** Active edit tool ('move' | 'cut' | 'split'). */
@@ -46,8 +51,10 @@ export type EditorSummary = {
         solo: boolean;
         armed: boolean;
         frozen: boolean;
-        /** Default GM program (0-127) for MIDI clips on this track; null = global default. */
+        /** Default program (0-127) for MIDI clips on this track: a GM program, or a drum kit when `drums`; null = global default. */
         instrumentProgram: number | null;
+        /** A drum track: its MIDI plays on the drum channel and `instrumentProgram` names a kit. */
+        drums: boolean;
         /** Insert FX chain, in order (effect ids / labels). */
         fxChain: string[];
         clipCount: number;
@@ -126,7 +133,7 @@ export function formattheDAWAppContext(context: RuntimeContext): string {
             'If the user asks to improve the prompt, propose a better prompt and emit set_prompt or improve_prompt if they ask you to apply it.',
             'If the user asks to change settings, emit concrete app actions; do not merely describe the settings.',
             'If a requested UI operation has no available action, explain the limitation and give the closest available action.',
-            'editorState below is the live EDIT arrangement. Every clip has kind "midi" (piano-roll clip with an editable note list, noteCount, instrumentProgram) or "audio". Every track has kind midi/audio/mixed/empty. Never assume a track is audio — read kind.',
+            'editorState below is the live EDIT arrangement. Every clip has kind "midi" (piano-roll clip with an editable note list, noteCount, instrumentProgram) or "audio". Every track has kind midi/audio/mixed/empty, and drums true on a drum track, whose instrumentProgram is a drum kit number. Never assume a track is audio — read kind.',
         ],
         currentUI: context.ui,
         locatableFeatures: context.locatableFeatures,
@@ -158,6 +165,9 @@ const chainLabels = (chain: EditorStoreSnapshot['masterFxChain'] | undefined): s
  * (it is pre-rendered for playback), so without `kind` the model has no way to
  * tell MIDI from audio and reports every track as audio.
  */
+/** The most meter changes and tempo events the summary lists. */
+const TIME_MAP_CAP = 64;
+
 export function summarizeEditor(editor: EditorStoreSnapshot): EditorSummary {
     // Bounded so a huge arrangement cannot blow the prompt.
     const CLIP_CAP = 48;
@@ -172,9 +182,17 @@ export function summarizeEditor(editor: EditorStoreSnapshot): EditorSummary {
         audioClipCount: editor.clips.length - midiClipCount,
         bpm: editor.bpm,
         timeSignature: {
-            num: editor.timeSignature?.num ?? 4,
-            den: editor.timeSignature?.den ?? 4,
+            num: editor.meterMap?.[0]?.meter.num ?? 4,
+            den: editor.meterMap?.[0]?.meter.den ?? 4,
         },
+        // Bounded like the clip list, so a movement with a change every bar cannot blow the prompt.
+        meterMap: (editor.meterMap ?? []).slice(0, TIME_MAP_CAP).map((s) => ({ bar: s.bar + 1, meter: editMeterLabel(s.meter) })),
+        tempoMap: (editor.tempoMap ?? []).slice(0, TIME_MAP_CAP).map((e) => {
+            const pos = editBeatToBarPos(editor.meterMap ?? [], e.beat);
+            return e.fermata
+                ? { bar: pos.bar, beat: pos.beatInBar, fermata: { beats: e.fermata.beats, stretch: e.fermata.stretch } }
+                : { bar: pos.bar, beat: pos.beatInBar, bpm: Math.round(e.bpm * 100) / 100, ...(e.curve === 'linear' ? { curve: 'linear' as const } : {}) };
+        }),
         snap: editor.snap,
         tool: editor.tool,
         playheadSec: round2(editor.playheadSec),
@@ -204,6 +222,7 @@ export function summarizeEditor(editor: EditorStoreSnapshot): EditorSummary {
                 armed: !!t.armed,
                 frozen: !!t.frozenOriginal,
                 instrumentProgram: t.instrumentProgram ?? null,
+                drums: t.isPercussion === true,
                 fxChain: chainLabels(t.fxChain),
                 clipCount: own.length,
             };

@@ -81,6 +81,7 @@ async function main(): Promise<void> {
     tracks: { id: string; name: string }[];
     selectedClipIds: string[];
     defaultName?: string;
+    openOn?: 'mix' | 'clips';
   }) => {
     const exported: Captured[] = [];
     let closedCount = 0;
@@ -130,10 +131,10 @@ async function main(): Promise<void> {
       assert.equal(input.type, 'radio');
       assert.equal(input.disabled, false, `${suffix} is selectable`);
     }
-    // format: both EXPORT_FORMATS entries, as a real, changeable <select>.
+    // format: every EXPORT_FORMATS entry (the two WAVs and MIDI), as a real, changeable <select>.
     const formatSel = byIdSuffix(dialog, '-format') as HTMLSelectElement;
     assert.equal(formatSel.tagName, 'SELECT');
-    assert.deepEqual(Array.from(formatSel.options).map((o) => o.value), ['wav16', 'wav32']);
+    assert.deepEqual(Array.from(formatSel.options).map((o) => o.value), ['wav16', 'wav32', 'midi']);
     // destination: all three ExportDestination values.
     const destSel = byIdSuffix(dialog, '-destination') as HTMLSelectElement;
     assert.deepEqual(Array.from(destSel.options).map((o) => o.value), ['both', 'library', 'download']);
@@ -149,6 +150,29 @@ async function main(): Promise<void> {
       assert.ok(label, `#${id} has a <label for>`);
     }
 
+    await act(async () => m.root.unmount());
+  }
+
+  /* ── a clip's menu opens the dialog on the selected clips ───────────────── */
+  {
+    const m = mount({
+      projectEndSec: 120,
+      selectionSec: null,
+      tracks: [{ id: 't1', name: 'Drums' }],
+      selectedClipIds: ['c1', 'c2'],
+      defaultName: 'my session',
+      openOn: 'clips',
+    });
+    await m.rerender();
+    const dialog = doc.body.querySelector('[role="dialog"]')!;
+    assert.equal((byIdSuffix(dialog, '-what-clips') as HTMLInputElement).checked, true, 'WHAT opens on the selection');
+    assert.equal((byIdSuffix(dialog, '-what-mix') as HTMLInputElement).checked, false);
+    await act(async () => { clickSubmit(dialog).click(); });
+    assert.equal(m.exported.length, 1);
+    const [item] = m.exported[0].plan.items;
+    assert.equal(item.kind, 'selection', 'confirming as opened exports the selected clips');
+    assert.deepEqual(item.request.scope, { kind: 'selection', clipIds: ['c1', 'c2'] });
+    assert.equal(item.request.includeFx, true, 'through every insert they play through live');
     await act(async () => m.root.unmount());
   }
 
@@ -262,7 +286,7 @@ async function main(): Promise<void> {
     assert.equal(plan.items.length, 1, 'one item for the one track picked');
     assert.equal(plan.items[0].kind, 'stem');
     assert.equal(plan.items[0].trackId, 't1');
-    assert.equal(plan.items[0].label, 'my session — t1.wav');
+    assert.equal(plan.items[0].label, 'my session — Drums.wav', "the stem's file is named after its track");
     await act(async () => m.root.unmount());
   }
 
@@ -304,6 +328,46 @@ async function main(): Promise<void> {
     const { plan } = m.exported[0];
     assert.equal(plan.items[0].request.float32, true, 'wav32 sets float32');
     assert.equal(plan.items[0].destination, 'library');
+    await act(async () => m.root.unmount());
+  }
+
+  /* ── MIDI: the notes as one file, no tail, saved where the user chooses ─── */
+  {
+    const m = mount({
+      projectEndSec: 120,
+      selectionSec: { startSec: 8, endSec: 24 },
+      tracks: [{ id: 't1', name: 'Strings' }, { id: 't2', name: 'Horns' }],
+      selectedClipIds: [],
+      defaultName: 'symphony',
+    });
+    await m.rerender();
+    const dialog = doc.body.querySelector('[role="dialog"]')!;
+    await setNativeValue(byIdSuffix(dialog, '-format') as HTMLSelectElement, 'midi');
+    // The destination select gives way to a Save As note: a MIDI file is not a library take.
+    assert.equal(dialog.querySelector('[id$="-destination"]'), null, 'no destination select for MIDI');
+    assert.match(dialog.textContent ?? '', /Save As: where you choose/);
+    // The tail has nothing to ring out: it is disabled and says why.
+    const tail = byIdSuffix(dialog, '-tail') as HTMLInputElement;
+    assert.equal(tail.disabled, true, 'the tail is disabled for MIDI');
+    const tailNote = doc.getElementById(tail.getAttribute('aria-describedby') ?? '');
+    assert.match(tailNote?.textContent ?? '', /no tail/);
+    // WHAT names one file for every choice.
+    assert.match(dialog.textContent ?? '', /Selected tracks — one file holding those tracks/);
+    await act(async () => { (byIdSuffix(dialog, '-what-stems') as HTMLInputElement).click(); });
+    await act(async () => { (byIdSuffix(dialog, '-track-t2') as HTMLInputElement).click(); });
+    await act(async () => { (byIdSuffix(dialog, '-range-selection') as HTMLInputElement).click(); });
+    assert.match(dialog.textContent ?? '', /symphony\.mid — Save As/, 'the preview names the file');
+    await act(async () => { clickSubmit(dialog).click(); });
+    const { plan, state } = m.exported[0];
+    assert.deepEqual(plan.items, [], 'MIDI renders no audio');
+    assert.deepEqual(plan.midiItems, [{ label: 'symphony.mid', scope: { kind: 'tracks', trackIds: ['t2'] }, rangeSec: { startSec: 8, endSec: 24 } }]);
+    assert.deepEqual(plan, exportDialogModel.buildRenderRequest(state), 'the plan is the model’s, unmodified');
+    // Every word of the dialog is 12px or larger.
+    const sized: Element[] = Array.from(dialog.querySelectorAll('[class*="text-["]'));
+    for (const el of sized) {
+      const sizes = (el.getAttribute('class') ?? '').match(/text-\[(\d+)px\]/g) ?? [];
+      for (const s of sizes) assert.ok(Number(s.replace(/\D/g, '')) >= 12, `${s} is under 12px`);
+    }
     await act(async () => m.root.unmount());
   }
 
@@ -474,6 +538,7 @@ async function main(): Promise<void> {
     const plan: ExportRenderPlan = {
       rangeError: null,
       items: [mixPlan.items[0], stemPlan.items[0], clipPlan.items[0]],
+      midiItems: [],
     };
 
     runExportPlan(plan);

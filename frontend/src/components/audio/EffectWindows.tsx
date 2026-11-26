@@ -35,12 +35,14 @@ import { FxRack } from './FxRack';
 import { EffectControls } from './effects/EffectControls';
 import { schemaForRackEffect } from './effects/effectSchema';
 import { VstEmbedHost } from './VstEmbedHost';
+import { FX_POPUP_ATTR, resizedWindowSize, type ResizeEdges } from '../../lib/fxPopupDismiss';
 import { GanPluginStage } from './GanPluginStage';
 import { useEditorStore } from '../../state/editorStore';
 import { sidechainsInto, wouldCycle, type RoutingRefusal } from '../../state/routingGraph';
 import { requireFeature } from '../../notices/featureGateStore';
 import { useVstEditorStore, vstEntryName } from '../../state/vstEditorStore';
 import { useGanStore } from '../../state/ganStore';
+import { useVstStore, vst3InstallHint } from '../../state/vstStore';
 import { EFFECT_LABELS, type ChainEntry } from '../../state/effectChainStore';
 import { getRackEffect, RACK_EFFECTS } from '../../lib/rackEffects';
 import { registerAresBridge, ARES_XY_PAD_FALLBACK_ID } from '../../lib/aresBridge';
@@ -51,9 +53,8 @@ import type { Vst3PluginInfo } from '../../lib/vstClient';
 export type FxScope =
   | { kind: 'master' }
   | { kind: 'masterVst' }
-  | { kind: 'track'; trackId: string };
-
-const scopeKey = (s: FxScope): string => (s.kind === 'track' ? `track:${s.trackId}` : s.kind);
+  | { kind: 'track'; trackId: string }
+  | { kind: 'bus'; busId: string };
 
 /** The chain of a lane that has never had an insert. One shared array, so a
  *  store selector that resolves to it returns the same reference on every read.
@@ -73,6 +74,7 @@ export function chainInState(
 ): readonly ChainEntry[] {
   if (scope.kind === 'master') return st.masterFxChain;
   if (scope.kind === 'masterVst') return st.masterVstChain;
+  if (scope.kind === 'bus') return st.buses.find((b) => b.id === scope.busId)?.fxChain ?? NO_ENTRIES;
   return st.tracks.find((t) => t.id === scope.trackId)?.fxChain ?? NO_ENTRIES;
 }
 
@@ -109,6 +111,10 @@ interface EffectWindowRec {
    *  opened from elsewhere, and it then opens at the right edge. */
   ox: number | null;
   oy: number | null;
+  /** Viewport px the window was dragged to from a resize grip; null until
+   *  then, and the window takes the size of what it shows. */
+  w: number | null;
+  h: number | null;
 }
 
 /** The viewport point an effect window opens at until it is dragged. */
@@ -125,8 +131,12 @@ interface EffectWindowState {
   aresOwnerScope: FxScope | null;
   open: (scope: FxScope, entryId: string, origin?: EffectWindowOrigin) => void;
   close: (entryId: string) => void;
+  /** Close every window, each the way `close` does (a press outside them). */
+  closeAll: () => void;
   bringToFront: (entryId: string) => void;
   move: (entryId: string, x: number, y: number) => void;
+  /** Give a window a size of its own, or null to fit what it shows again. */
+  resize: (entryId: string, w: number | null, h: number | null) => void;
   setAresOwner: (scope: FxScope | null, entryId: string | null) => void;
 }
 
@@ -144,7 +154,7 @@ export const useEffectWindowStore = create<EffectWindowState>((set, get) => ({
     set({
       windows: [
         ...s.windows,
-        { entryId, scope, z: s.topZ + 1, x: null, y: null, ox: origin?.x ?? null, oy: origin?.y ?? null },
+        { entryId, scope, z: s.topZ + 1, x: null, y: null, ox: origin?.x ?? null, oy: origin?.y ?? null, w: null, h: null },
       ],
       topZ: s.topZ + 1,
     });
@@ -161,6 +171,9 @@ export const useEffectWindowStore = create<EffectWindowState>((set, get) => ({
     }
     set({ windows: get().windows.filter((w) => w.entryId !== entryId) });
   },
+  closeAll: () => {
+    for (const w of get().windows) get().close(w.entryId);
+  },
   bringToFront: (entryId) => {
     const s = get();
     const win = s.windows.find((w) => w.entryId === entryId);
@@ -172,6 +185,8 @@ export const useEffectWindowStore = create<EffectWindowState>((set, get) => ({
   },
   move: (entryId, x, y) =>
     set({ windows: get().windows.map((w) => (w.entryId === entryId ? { ...w, x, y } : w)) }),
+  resize: (entryId, w, h) =>
+    set({ windows: get().windows.map((rec) => (rec.entryId === entryId ? { ...rec, w, h } : rec)) }),
   setAresOwner: (scope, entryId) => set({ aresOwnerScope: scope, aresOwnerEntryId: entryId }),
 }));
 
@@ -192,6 +207,21 @@ export function takeAresOwnership(scope: FxScope, entryId: string): void {
   })();
 }
 
+/**
+ * Open a VST entry's own editor, with its captured state written back onto the
+ * chain the scope names: a track's inserts, a bus's inserts or the master VST
+ * chain. The one opener every FX list shares, EDIT's racks and the mixer's.
+ */
+export function openVstEditorForScope(scope: FxScope, entry: ChainEntry): void {
+  const sink = (entryId: string, raw: string): void => {
+    const st = useEditorStore.getState();
+    if (scope.kind === 'track') st.setTrackVstRawState(scope.trackId, entryId, raw);
+    else if (scope.kind === 'bus') st.setBusVstRawState(scope.busId, entryId, raw);
+    else st.setMasterVstRawState(entryId, raw);
+  };
+  useVstEditorStore.getState().open(entry, sink);
+}
+
 /** The single entry point the FX lists use: open (or focus) the entry's
  *  window and kick the kind-specific session (native VST GUI / gan surface). */
 export function openEffectWindow(
@@ -208,14 +238,14 @@ export function openEffectWindow(
 // ── Host props (WaveformEditor supplies its automation-aware param plumbing) ─
 
 export interface EffectWindowsHostProps {
-  writeParams: (scope: { kind: 'master' } | { kind: 'track'; trackId: string }, entryId: string, params: Record<string, number>) => void;
+  writeParams: (scope: FxScope, entryId: string, params: Record<string, number>) => void;
   /** The gesture boundary around a run of `writeParams` calls. Every panel a
    *  window can show reports one — FxRack's bespoke panels and the
    *  schema-driven EffectControls alike. Per ENTRY: one surface writes several
    *  param keys. See FxRack's `onParamsGestureStart`. */
-  gestureStart: (scope: { kind: 'master' } | { kind: 'track'; trackId: string }, entryId: string) => void;
-  gestureEnd: (scope: { kind: 'master' } | { kind: 'track'; trackId: string }, entryId: string) => void;
-  displayParams: (scope: { kind: 'master' } | { kind: 'track'; trackId: string }, entryId: string) => Record<string, number> | undefined;
+  gestureStart: (scope: FxScope, entryId: string) => void;
+  gestureEnd: (scope: FxScope, entryId: string) => void;
+  displayParams: (scope: FxScope, entryId: string) => Record<string, number> | undefined;
   openVst: (scope: FxScope, entry: ChainEntry) => void;
   projectBpm: number;
 }
@@ -226,6 +256,7 @@ function removeEntry(scope: FxScope, entryId: string): void {
   const st = useEditorStore.getState();
   if (scope.kind === 'master') st.removeMasterEffect(entryId);
   else if (scope.kind === 'masterVst') st.removeMasterVst(entryId);
+  else if (scope.kind === 'bus') st.removeBusEffect(scope.busId, entryId);
   else st.removeTrackEffect(scope.trackId, entryId);
   useEffectWindowStore.getState().close(entryId);
 }
@@ -233,14 +264,16 @@ function removeEntry(scope: FxScope, entryId: string): void {
 function toggleEntry(scope: FxScope, entryId: string): void {
   const st = useEditorStore.getState();
   if (scope.kind === 'master') st.toggleMasterEffect(entryId);
-  else if (scope.kind === 'track') st.toggleTrackEffect(scope.trackId, entryId);
-  // masterVst entries have no enable toggle (the frozen render applies all).
+  else if (scope.kind === 'masterVst') st.toggleMasterVst(entryId);
+  else if (scope.kind === 'bus') st.toggleBusEffect(scope.busId, entryId);
+  else st.toggleTrackEffect(scope.trackId, entryId);
 }
 
 function reorderEntry(scope: FxScope, from: number, to: number): void {
   const st = useEditorStore.getState();
   if (scope.kind === 'master') st.reorderMasterEffect(from, to);
   else if (scope.kind === 'masterVst') st.reorderMasterVst(from, to);
+  else if (scope.kind === 'bus') st.reorderBusEffect(scope.busId, from, to);
   else st.reorderTrackEffect(scope.trackId, from, to);
 }
 
@@ -271,8 +304,8 @@ function keyRefusalMessage(reason: RoutingRefusal): string {
  * through anyway — the store is the authority, and the graph can move between
  * render and click — is surfaced as a notice.
  */
-const KeyFromPicker: React.FC<{ nodeId: string; entryId: string; label: string }> = ({
-  nodeId, entryId, label,
+const KeyFromPicker: React.FC<{ nodeKind: 'track' | 'bus'; nodeId: string; entryId: string; label: string }> = ({
+  nodeKind, nodeId, entryId, label,
 }) => {
   const routing = useEditorStore((s) => s.routing);
   const tracks = useEditorStore((s) => s.tracks);
@@ -303,7 +336,7 @@ const KeyFromPicker: React.FC<{ nodeId: string; entryId: string; label: string }
         title={`Sidechain key input for ${label}`}
         onChange={(e) => {
           const next = e.target.value;
-          const refusal = setEffectSidechain({ kind: 'track', id: nodeId }, entryId, next || null);
+          const refusal = setEffectSidechain({ kind: nodeKind, id: nodeId }, entryId, next || null);
           if (!refusal) return;
           requireFeature({
             id: 'routing:refused',
@@ -344,14 +377,11 @@ const EffectWindowCard: React.FC<{
 }> = ({ win, index, host }) => {
   // Subscribe to the owning chain so the window re-renders with param edits
   // and auto-closes when the entry (or its track) is removed elsewhere.
-  const entry = useEditorStore((s) => {
-    if (win.scope.kind === 'master') return s.masterFxChain.find((e) => e.id === win.entryId);
-    if (win.scope.kind === 'masterVst') return s.masterVstChain.find((e) => e.id === win.entryId);
-    return s.tracks.find((t) => t.id === (win.scope as { trackId: string }).trackId)?.fxChain?.find((e) => e.id === win.entryId);
-  });
+  const entry = useEditorStore((s) => chainInState(s, win.scope).find((e) => e.id === win.entryId));
   const close = useEffectWindowStore((s) => s.close);
   const bringToFront = useEffectWindowStore((s) => s.bringToFront);
   const move = useEffectWindowStore((s) => s.move);
+  const resize = useEffectWindowStore((s) => s.resize);
   const aresOwnerEntryId = useEffectWindowStore((s) => s.aresOwnerEntryId);
 
   const vstSessionEntryId = useVstEditorStore((s) => s.entryId);
@@ -383,19 +413,30 @@ const EffectWindowCard: React.FC<{
   const vstOwnsSession = !!entry.vst && vstSessionEntryId === entry.id && vstSessionOwnerTab === 'edit' && !!vstSessionPath;
   const aresOwnsSession = kind === 'gan' && aresOwnerEntryId === entry.id && !!ganActiveUrl;
 
-  // Sizing per kind (viewport px; the card is portaled outside the zoom).
-  const size: React.CSSProperties =
-    kind === 'vst'
+  // Sizing per kind (viewport px; the card is portaled outside the zoom). A
+  // window dragged from a grip keeps that size. A plugin's window otherwise
+  // takes the size of the plugin's own editor: the host box inside it is as
+  // large as the editor and the card wraps it, so no fixed frame clips a large
+  // editor or leaves a small one in a corner. `size` is then only the estimate
+  // the opening position is clamped with.
+  const userSized = win.w != null && win.h != null;
+  const vstFits = kind === 'vst' && vstOwnsSession && !userSized;
+  const size: React.CSSProperties = userSized
+    ? { width: `${win.w}px`, height: `${win.h}px` }
+    : kind === 'vst'
       ? vstOwnsSession && vstNatural
-        ? { width: `min(${vstNatural.w + 20}px, 92vw)`, height: `min(${vstNatural.h + 74}px, 85vh)` }
+        ? { width: `min(${vstNatural.w + 36}px, calc(100vw - 16px))`, height: `min(${vstNatural.h + 96}px, calc(100vh - 16px))` }
         : vstOwnsSession
-          ? { width: 'min(640px, 92vw)', height: 'min(480px, 72vh)' }
+          ? { width: 'min(500px, 92vw)', height: 'min(400px, 85vh)' }
           : { width: 'min(360px, 92vw)' }
       : kind === 'gan'
         ? aresOwnsSession
           ? { width: 'min(720px, 92vw)', height: 'min(520px, 72vh)' }
           : { width: 'min(540px, 92vw)', maxHeight: '78vh' }
         : { width: 'min(500px, 92vw)', maxHeight: '78vh' };
+  const applied: React.CSSProperties = vstFits
+    ? { minWidth: 'min(360px, 92vw)', maxWidth: 'calc(100vw - 16px)', maxHeight: 'calc(100vh - 16px)' }
+    : size;
 
   // An undragged window opens beside the FX list it came from, or at the right
   // edge when it opened from elsewhere, clear of the track headers either way.
@@ -441,10 +482,40 @@ const EffectWindowCard: React.FC<{
     window.addEventListener('pointercancel', onUp);
   };
 
-  const paramScope =
-    win.scope.kind === 'track'
-      ? ({ kind: 'track', trackId: win.scope.trackId } as const)
-      : ({ kind: 'master' } as const);
+  // A grip on the right edge, the bottom edge or the corner sizes the window.
+  // The pointer is captured, so the drag keeps arriving while it crosses a
+  // plugin's native window. The window is pinned where it stands first: an
+  // undragged window is placed from its width, and would slide as it resized.
+  const startResize = (edges: ResizeEdges) => (e: React.PointerEvent) => {
+    const el = rootRef.current;
+    if (!el || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = el.getBoundingClientRect();
+    const start = { w: rect.width, h: rect.height, left: rect.left, top: rect.top };
+    const x0 = e.clientX;
+    const y0 = e.clientY;
+    move(win.entryId, rect.left, rect.top);
+    resize(win.entryId, Math.round(rect.width), Math.round(rect.height));
+    (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+    const onMove = (ev: PointerEvent) => {
+      const next = resizedWindowSize(start, ev.clientX - x0, ev.clientY - y0, edges, {
+        w: window.innerWidth,
+        h: window.innerHeight,
+      });
+      resize(win.entryId, next.w, next.h);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  const paramScope = win.scope;
 
   return createPortal(
     <div
@@ -452,8 +523,9 @@ const EffectWindowCard: React.FC<{
       role="dialog"
       aria-label={`${label} controls`}
       className={`fixed hardware-card bg-black/95 border ${tint.border} rounded-lg shadow-2xl flex flex-col overflow-hidden`}
-      style={{ ...position, zIndex: win.z, ...size }}
+      style={{ ...position, zIndex: win.z, ...applied }}
       onMouseDown={() => bringToFront(win.entryId)}
+      {...{ [FX_POPUP_ATTR]: '' }}
     >
       {/* Title bar — the drag handle. Same chrome for every effect kind. */}
       <div
@@ -464,7 +536,7 @@ const EffectWindowCard: React.FC<{
           : kind === 'gan' ? <Blocks className={`w-3.5 h-3.5 ${tint.text}`} />
             : <SlidersHorizontal className={`w-3.5 h-3.5 ${tint.text}`} />}
         <span className={`font-display text-xs font-bold uppercase tracking-wider truncate ${tint.text}`}>{label}</span>
-        {win.scope.kind !== 'masterVst' && kind !== 'vst' && (
+        {kind !== 'vst' && (
           <button
             onClick={() => toggleEntry(win.scope, entry.id)}
             aria-pressed={entry.enabled}
@@ -487,13 +559,14 @@ const EffectWindowCard: React.FC<{
       {/* Body — exactly what MIX's Effect Stage renders for this kind. */}
       {kind === 'vst' ? (
         vstOwnsSession ? (
-          <div className="flex-1 min-h-0">
+          <div className="flex-1 min-h-0 min-w-0 flex flex-col">
             <VstEmbedHost
               pluginPath={vstSessionPath!}
               pluginName={vstSessionName ?? label}
               error={vstSessionError ?? undefined}
               onClose={() => useVstEditorStore.getState().close()}
               onNaturalSize={onVstNaturalSize}
+              fit
             />
           </div>
         ) : (
@@ -512,16 +585,14 @@ const EffectWindowCard: React.FC<{
                 Open plugin GUI
               </button>
             </div>
-            {win.scope.kind !== 'masterVst' && (
-              <VstParamPanel
-                entry={entry}
-                idPrefix={`fxwin-${entry.id}`}
-                display={host.displayParams(paramScope, entry.id)}
-                onWrite={(p) => host.writeParams(paramScope, entry.id, p)}
-                onGestureStart={() => host.gestureStart(paramScope, entry.id)}
-                onGestureEnd={() => host.gestureEnd(paramScope, entry.id)}
-              />
-            )}
+            <VstParamPanel
+              entry={entry}
+              idPrefix={`fxwin-${entry.id}`}
+              display={host.displayParams(paramScope, entry.id)}
+              onWrite={(p) => host.writeParams(paramScope, entry.id, p)}
+              onGestureStart={() => host.gestureStart(paramScope, entry.id)}
+              onGestureEnd={() => host.gestureEnd(paramScope, entry.id)}
+            />
           </div>
         )
       ) : kind === 'gan' ? (
@@ -566,12 +637,14 @@ const EffectWindowCard: React.FC<{
         )
       ) : (
         <div className="p-2 overflow-y-auto min-h-0 flex flex-col gap-2">
-          {/* The key picker, for an effect that takes one. TRACK scope only:
-              `wireRoutingGraph` keys track and bus racks, and a bus rack has no
-              window here, so a track window is the whole surface. The master
-              rack is downstream of the sum and is deliberately not keyable. */}
+          {/* The key picker, for an effect that takes one: `wireRoutingGraph`
+              keys track and bus racks alike. The master rack is downstream of
+              the sum and is deliberately not keyable. */}
           {win.scope.kind === 'track' && getRackEffect(entry.effect)?.keyInput && (
-            <KeyFromPicker nodeId={win.scope.trackId} entryId={entry.id} label={label} />
+            <KeyFromPicker nodeKind="track" nodeId={win.scope.trackId} entryId={entry.id} label={label} />
+          )}
+          {win.scope.kind === 'bus' && getRackEffect(entry.effect)?.keyInput && (
+            <KeyFromPicker nodeKind="bus" nodeId={win.scope.busId} entryId={entry.id} label={label} />
           )}
           <FxRack
             chain={[entry]}
@@ -590,6 +663,31 @@ const EffectWindowCard: React.FC<{
           />
         </div>
       )}
+
+      {/* Resize grips: the right edge, the bottom edge and the corner. They sit
+          in the card's own border and padding, clear of a plugin's window.
+          Pointer-only, like the title bar's drag. */}
+      <div
+        aria-hidden="true"
+        onPointerDown={startResize({ right: true, bottom: false })}
+        className="absolute top-9 bottom-3.5 right-0 w-1.5 cursor-ew-resize touch-none"
+      />
+      <div
+        aria-hidden="true"
+        onPointerDown={startResize({ right: false, bottom: true })}
+        className="absolute bottom-0 left-0 right-3.5 h-1.5 cursor-ns-resize touch-none"
+      />
+      <div
+        aria-hidden="true"
+        title="Drag to resize. Double-click to fit."
+        onPointerDown={startResize({ right: true, bottom: true })}
+        onDoubleClick={() => resize(win.entryId, null, null)}
+        className="absolute bottom-0 right-0 w-3.5 h-3.5 cursor-nwse-resize touch-none text-zinc-500 hover:text-white"
+      >
+        <svg viewBox="0 0 14 14" className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+          <path d="M12 6 6 12M12 10l-2 2" />
+        </svg>
+      </div>
     </div>,
     document.body,
   );
@@ -617,6 +715,7 @@ export const EffectWindowsHost: React.FC<EffectWindowsHostProps> = (props) => {
       updateParams: (id, params) => {
         const st = useEditorStore.getState();
         if (scope.kind === 'track') st.updateTrackEffectParams(scope.trackId, id, params);
+        else if (scope.kind === 'bus') st.updateBusEffectParams(scope.busId, id, params);
         else st.updateMasterEffectParams(id, params);
       },
     });
@@ -681,8 +780,6 @@ export const FxChainList: React.FC<FxChainListProps> = ({
   // reference for a lane with no chain yet; see its comment.
   const chain = useEditorStore((s) => chainInState(s, scope));
   const openWindows = useEffectWindowStore((s) => s.windows);
-  const [showVstBrowser, setShowVstBrowser] = useState(false);
-  const addEffectId = `fx-add-effect-${useId()}`;
   const listRef = useRef<HTMLDivElement | null>(null);
   const rowsRef = useRef<HTMLDivElement | null>(null);
   // A row added while the rows scroll lands at the bottom, out of view; bring
@@ -702,7 +799,7 @@ export const FxChainList: React.FC<FxChainListProps> = ({
   };
 
   return (
-    <div ref={listRef} className={`flex flex-col gap-1.5 ${scrollRows ? 'min-h-0' : ''}`}>
+    <div ref={listRef} className={`flex flex-col gap-1.5 ${scrollRows ? 'min-h-0' : ''}`} {...{ [FX_POPUP_ATTR]: '' }}>
       {chain.length === 0 ? (
         <p className="font-sans text-xs font-bold text-zinc-500">{emptyHint}</p>
       ) : (
@@ -723,19 +820,17 @@ export const FxChainList: React.FC<FxChainListProps> = ({
                   isOpen ? 'border-purple-500/40 bg-purple-500/10' : 'border-white/5 bg-black/40 hover:bg-white/5'
                 }`}
               >
-                {scope.kind !== 'masterVst' && (
-                  <button
-                    onClick={() => toggleEntry(scope, entry.id)}
-                    aria-pressed={entry.enabled}
-                    aria-label={entry.enabled ? `Bypass ${effectEntryLabel(entry)}` : `Enable ${effectEntryLabel(entry)}`}
-                    title={entry.enabled ? 'Bypass' : 'Enable'}
-                    className={`w-2.5 h-2.5 rounded-full shrink-0 border ${
-                      entry.enabled
-                        ? 'bg-purple-400 border-purple-300 shadow-[0_0_6px_rgba(192,132,252,0.7)]'
-                        : 'bg-transparent border-zinc-600'
-                    }`}
-                  />
-                )}
+                <button
+                  onClick={() => toggleEntry(scope, entry.id)}
+                  aria-pressed={entry.enabled}
+                  aria-label={entry.enabled ? `Bypass ${effectEntryLabel(entry)}` : `Enable ${effectEntryLabel(entry)}`}
+                  title={entry.enabled ? 'Bypass' : 'Enable'}
+                  className={`w-2.5 h-2.5 rounded-full shrink-0 border ${
+                    entry.enabled
+                      ? 'bg-purple-400 border-purple-300 shadow-[0_0_6px_rgba(192,132,252,0.7)]'
+                      : 'bg-transparent border-zinc-600'
+                  }`}
+                />
                 {/* Row body — clicking opens the entry's control window. */}
                 <button
                   onClick={() => onOpenEntry(scope, entry, windowOrigin())}
@@ -783,91 +878,140 @@ export const FxChainList: React.FC<FxChainListProps> = ({
       )}
 
       {/* ONE add area: built-ins and VSTs together, no separate sections. */}
-      {(onAddEffect || onAddVst) && (
-        <div className="shrink-0 flex flex-col gap-1 border-t border-white/10 pt-1.5">
-          <div className="flex items-center gap-1.5">
-            {onAddEffect && (
-              <>
-                <label htmlFor={addEffectId} className="sr-only">Add effect</label>
-                <select
-                  id={addEffectId}
-                  name="fx-add-effect"
-                  value=""
-                  onChange={(e) => {
-                    if (e.target.value) onAddEffect(e.target.value);
-                    e.target.value = '';
-                  }}
-                  className="form-select flex-1 min-w-0 px-1.5 py-1 font-sans font-bold text-xs"
-                >
-                  <option value="">+ Add effect…</option>
-                  {RACK_EFFECTS.map((def) => (
-                    <option key={def.id} value={def.id}>{def.label}</option>
-                  ))}
-                </select>
-              </>
-            )}
-            {onAddVst && (
+      <FxAddMenu
+        onAddEffect={onAddEffect}
+        onAddVst={onAddVst}
+        vstPlugins={vstPlugins}
+        vstScanning={vstScanning}
+        onRescanVst={onRescanVst}
+        inChain={(pl) => chain.some((e) => e.vst?.plugin_path === pl.path)}
+      />
+    </div>
+  );
+};
+
+// ── FxAddMenu: the one add area every effect slot shares ────────────────────
+
+export interface FxAddMenuProps {
+  /** Add a built-in rack effect (undefined hides the rack-add select). */
+  onAddEffect?: (effectId: string) => void;
+  /** Add a VST3 (undefined hides the plugin browser). */
+  onAddVst?: (plugin: Vst3PluginInfo) => void;
+  vstPlugins?: Vst3PluginInfo[];
+  vstScanning?: boolean;
+  onRescanVst?: () => void;
+  /** Whether the slot's chain already holds this plugin; its row then reads as
+   *  the one that opens the plugin's controls. */
+  inChain?: (plugin: Vst3PluginInfo) => boolean;
+}
+
+/**
+ * The add area of an effect slot: every rack effect in one select, and the
+ * scanned VST3 plugins in a browser behind the VST button. It holds no chain
+ * of its own, so a slot whose chain lives outside the editor store (a PERFORM
+ * column) offers the same catalog through the same controls as EDIT's racks.
+ */
+export const FxAddMenu: React.FC<FxAddMenuProps> = ({
+  onAddEffect,
+  onAddVst,
+  vstPlugins = [],
+  vstScanning = false,
+  onRescanVst,
+  inChain: isInChain,
+}) => {
+  const vstInstallFolder = useVstStore((s) => s.installFolder);
+  const [showVstBrowser, setShowVstBrowser] = useState(false);
+  const addEffectId = `fx-add-effect-${useId()}`;
+  const vstBrowserId = `fx-add-vst-${useId()}`;
+  if (!onAddEffect && !onAddVst) return null;
+  return (
+    <div className="shrink-0 flex flex-col gap-1 border-t border-white/10 pt-1.5">
+      <div className="flex items-center gap-1.5">
+        {onAddEffect && (
+          <>
+            <label htmlFor={addEffectId} className="sr-only">Add effect</label>
+            <select
+              id={addEffectId}
+              name="fx-add-effect"
+              value=""
+              onChange={(e) => {
+                if (e.target.value) onAddEffect(e.target.value);
+                e.target.value = '';
+              }}
+              className="form-select flex-1 min-w-0 px-1.5 py-1 font-sans font-bold text-xs"
+            >
+              <option value="">+ Add effect…</option>
+              {RACK_EFFECTS.map((def) => (
+                <option key={def.id} value={def.id}>{def.label}</option>
+              ))}
+            </select>
+          </>
+        )}
+        {onAddVst && (
+          <button
+            type="button"
+            onClick={() => setShowVstBrowser((v) => !v)}
+            aria-pressed={showVstBrowser}
+            aria-expanded={showVstBrowser}
+            aria-controls={showVstBrowser ? vstBrowserId : undefined}
+            title="Add a VST3 plugin"
+            className={`shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded border font-display text-xs font-bold uppercase tracking-wider transition-colors ${
+              showVstBrowser ? 'border-teal-500/40 bg-teal-500/15 text-teal-200' : 'border-white/10 text-zinc-400 hover:bg-white/5 hover:text-white'
+            }`}
+          >
+            <Plug className="w-3 h-3" /> VST
+          </button>
+        )}
+      </div>
+      {onAddVst && showVstBrowser && (
+        <div id={vstBrowserId} className="flex flex-col gap-0.5">
+          <div className="flex items-center justify-between">
+            <span className="font-display text-xs font-bold uppercase tracking-wider text-zinc-400">Plugins ({vstPlugins.length})</span>
+            {onRescanVst && (
               <button
-                onClick={() => setShowVstBrowser((v) => !v)}
-                aria-pressed={showVstBrowser}
-                title="Add a VST3 plugin"
-                className={`shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded border font-display text-xs font-bold uppercase tracking-wider transition-colors ${
-                  showVstBrowser ? 'border-teal-500/40 bg-teal-500/15 text-teal-200' : 'border-white/10 text-zinc-400 hover:bg-white/5 hover:text-white'
-                }`}
+                type="button"
+                onClick={onRescanVst}
+                disabled={vstScanning}
+                className="btn-ghost inline-flex items-center gap-1 disabled:opacity-40"
+                title="Rescan VST3 folders"
+                aria-label="Rescan VST3 folders"
               >
-                <Plug className="w-3 h-3" /> VST
+                {vstScanning ? <Loader2 className="w-3 h-3 animate-spin" /> : <RefreshCw className="w-3 h-3" />}
               </button>
             )}
           </div>
-          {onAddVst && showVstBrowser && (
-            <div className="flex flex-col gap-0.5">
-              <div className="flex items-center justify-between">
-                <span className="font-display text-xs font-bold uppercase tracking-wider text-zinc-400">Plugins ({vstPlugins.length})</span>
-                {onRescanVst && (
+          {vstPlugins.length === 0 ? (
+            <p className="font-sans text-xs font-bold text-zinc-500 leading-relaxed">
+              {vstScanning ? 'Scanning…' : `No VST3 plugins found. ${vst3InstallHint(vstInstallFolder)}`}
+            </p>
+          ) : (
+            <div className="max-h-32 overflow-y-auto flex flex-col gap-0.5">
+              {vstPlugins.map((pl) => {
+                const inChain = isInChain?.(pl) ?? false;
+                // The plugin's OWN name once the backend probe has read it;
+                // the file stem is only the fallback. The vendor rides
+                // alongside as a muted secondary label, so two plugins that
+                // share a short name stay tellable apart.
+                const name = pl.display_name || pl.name;
+                return (
                   <button
-                    onClick={onRescanVst}
-                    disabled={vstScanning}
-                    className="btn-ghost inline-flex items-center gap-1 disabled:opacity-40"
-                    title="Rescan VST3 folders"
-                    aria-label="Rescan VST3 folders"
+                    key={pl.path}
+                    type="button"
+                    onClick={() => onAddVst(pl)}
+                    title={inChain ? `Open ${name} controls` : `Insert ${name}`}
+                    className={`flex items-center gap-1.5 text-left px-1.5 py-1 rounded font-sans text-xs font-bold truncate transition-colors border ${
+                      inChain ? 'bg-teal-500/15 text-teal-300 border-teal-500/30' : 'text-zinc-400 hover:bg-white/5 hover:text-white border-transparent'
+                    }`}
                   >
-                    {vstScanning ? <Loader2 className="w-3 h-3 animate-spin" /> : <RefreshCw className="w-3 h-3" />}
+                    <Plug className="w-3 h-3 text-teal-300 shrink-0" />
+                    <span className="flex-1 min-w-0 truncate">{name}</span>
+                    {pl.manufacturer && (
+                      <span className="shrink-0 max-w-20 truncate font-sans text-xs font-bold text-zinc-600">{pl.manufacturer}</span>
+                    )}
+                    {!inChain && <Plus className="w-3 h-3 text-zinc-500 shrink-0" />}
                   </button>
-                )}
-              </div>
-              {vstPlugins.length === 0 ? (
-                <p className="font-sans text-xs font-bold text-zinc-500 leading-relaxed">
-                  {vstScanning ? 'Scanning…' : 'No VST3 plugins found. Set your plugin folders in Settings, then rescan.'}
-                </p>
-              ) : (
-                <div className="max-h-32 overflow-y-auto flex flex-col gap-0.5">
-                  {vstPlugins.map((pl) => {
-                    const inChain = chain.some((e) => e.vst?.plugin_path === pl.path);
-                    // The plugin's OWN name once the backend probe has read it;
-                    // the file stem is only the fallback. The vendor rides
-                    // alongside as a muted secondary label, so two plugins that
-                    // share a short name stay tellable apart.
-                    const name = pl.display_name || pl.name;
-                    return (
-                      <button
-                        key={pl.path}
-                        onClick={() => onAddVst(pl)}
-                        title={inChain ? `Open ${name} controls` : `Insert ${name}`}
-                        className={`flex items-center gap-1.5 text-left px-1.5 py-1 rounded font-sans text-xs font-bold truncate transition-colors border ${
-                          inChain ? 'bg-teal-500/15 text-teal-300 border-teal-500/30' : 'text-zinc-400 hover:bg-white/5 hover:text-white border-transparent'
-                        }`}
-                      >
-                        <Plug className="w-3 h-3 text-teal-300 shrink-0" />
-                        <span className="flex-1 min-w-0 truncate">{name}</span>
-                        {pl.manufacturer && (
-                          <span className="shrink-0 max-w-20 truncate font-sans text-xs font-bold text-zinc-600">{pl.manufacturer}</span>
-                        )}
-                        {!inChain && <Plus className="w-3 h-3 text-zinc-500 shrink-0" />}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+                );
+              })}
             </div>
           )}
         </div>

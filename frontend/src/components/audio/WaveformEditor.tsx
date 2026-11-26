@@ -1,33 +1,43 @@
 import { startRenderingWithVoid } from '../../modules/void/runtime';
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal, flushSync } from 'react-dom';
+import { useShallow } from 'zustand/react/shallow';
 import {
   Scissors, Play, Square, ZoomIn, ZoomOut,
-  Magnet, Trash2, Move, Plus, Volume2, Upload, Save, Piano, Paintbrush, X, Wand2, Layers,
+  Trash2, Move, Plus, Volume2, Upload, Save, Piano, Paintbrush, X, Wand2, Layers,
   SlidersHorizontal, Undo2, Redo2, Gauge, Repeat, Flag, Circle, Copy, Music,
   Plug, Snowflake, Loader2, ChevronUp, ChevronDown, RefreshCw, Blocks,
-  Maximize2, Rows3, Keyboard, AudioLines, Spline, FolderOpen, Check,
-  Settings2, ScanSearch, BoxSelect, Ellipsis, AudioWaveform, Bot,
+  Maximize2, Rows3, Keyboard, Eye, Wrench, AudioLines, Spline, FolderOpen, Check,
+  Settings2, ScanSearch, BoxSelect, Ellipsis, AudioWaveform, Bot, Drum, ListTree,
 } from 'lucide-react';
+import { addSectionMarkersToClip } from '../../lib/songSectionActions';
 import { deriveStyle, deriveLyrics } from '../../catalog/catalogSearch';
 import { addBlobsToChimera } from '../../lib/chimeraClient';
 import { stripSourceId } from '../../lib/displayName';
 import { SlideTrack } from './SlideTrack';
 import { SemanticWave } from './SemanticWave';
+import { WaveformModeToggle } from './WaveformModeControl';
 import { MetamorphPanel } from './MetamorphPanel';
 import { useMorphStore } from '../../state/morphEngine';
 import { useMetamorphPanelRequest } from '../../state/metamorphPanelRequestStore';
 import { MagentaToolStage } from './MagentaToolStage';
+import { TrackVstInstrument } from './TrackVstInstrument';
 import { MAGENTA_TOOLS, magentaToolById, type MagentaTool } from '../../lib/magentaToolCatalog';
 import { AutomationLane } from './AutomationLane';
+import { TrackVolumeLines } from './TrackVolumeLine';
+import { volumeBand } from '../../lib/volumeLine';
+import { addVolumeKeyframe } from '../../state/volumeKeyframes';
 import { buildAddAutomationLaneOptions } from './automationLaneOptions';
 import { RACK_EFFECTS, getRackEffect, buildEffectChain, ensureChopModule } from '../../lib/rackEffects';
-import { decodeClipBlob } from '../../lib/decodeCache';
+import { decodeClipBlob, releaseDecoded } from '../../lib/decodeCache';
 import { type FadeCurve } from '../../lib/clipFade';
 import {
-  BOUNCE_SAMPLE_RATE, encodeBounce, renderBounce, renderExtentSec,
-  type BounceRequest, type RenderDeps,
+  BOUNCE_SAMPLE_RATE, clipsInScope, encodeBounce, instrumentTracksInScope, isExternalMidiClip, printInstrumentTracks, renderExtentSec,
+  type BounceRequest, type BounceScope, type InstrumentPrint, type RenderDeps,
 } from '../../lib/renderCore';
+import { isInstrumentClip } from '../../lib/vstInstrumentMidi';
+import { clipWithAudio, clipsWithMidiAudio, dropAutoRender, midiRenderStatusText, requestMidiRender, useMidiRenderQueue, type MidiRenderMode } from '../../state/midiRenderQueue';
+import { configureAppMidiRenderQueue } from '../../state/appMidiRenderer';
 import { crossfadeRegions } from '../../lib/crossfade';
 import {
   MIN_CLIP_SEC,
@@ -41,31 +51,56 @@ import { effectiveZoom } from '../../lib/canvasScale';
 import { ownsKey } from '../../lib/keyScope';
 import { encodeWav } from '../../lib/wavEncode';
 import type { AudioDragItem } from '../../lib/audioDnD';
-import { useExternalDragStore } from '../../state/externalDragStore';
-import { useEditorStore, automationLaneFeed, beginUndoStep, computePeaks, freezeSignature, sampleLane, automationTargetKey, clipPeakGain, clipSourceSpanSec, clipStretchRate, snapStepSec, SNAP_DIVISIONS, TRACK_HEIGHT_MIN, TRACK_HEIGHT_MAX, ZOOM_MIN, ZOOM_MAX, type AudioClip, type EditorTrack, type SnapDivision, type AutomationTarget, type AutomationLane as AutomationLaneT, type TimelineMarker } from '../../state/editorStore';
+import { beginClipDragOut, dragOutHasContent, planClipDragOut } from '../../state/clipDragOut';
+import { TrackTemplatePicker } from './TrackTemplatePicker';
+import { useEditorStore, activeTrackInstrument, automationEntryFor, automationLaneFeed, beginUndoStep, computePeaks, documentFreezeSignature, isFxAutomationKind, sampleLane, automationTargetKey, midiCcOfTarget, vstParamIndexOfKey, clipPeakGain, clipSourceSpanSec, clipStretchRate, snapStepSecAt, snapDivisionLabel, SNAP_DIVISIONS, TRACK_HEIGHT_MIN, TRACK_HEIGHT_MAX, ZOOM_MIN, ZOOM_MAX, type AudioClip, type EditorTrack, type SnapDivision, type AutomationTarget, type AutomationLane as AutomationLaneT, type TimelineMarker } from '../../state/editorStore';
+import { partController } from '../../lib/rollTracks';
 import { AUTOMATION_MODES, holdsAfterRelease, type AutomationMode } from '../../lib/automationModes';
 import { createAutomationGesture, type AutomationGesture } from '../../lib/automationGesture';
 import { useLibraryStore, type LibraryEntry } from '../../state/libraryStore';
-import { LIBRARY_ID_MIME, MIDI_ID_MIME, STEM_ID_MIME, dropHasLibraryOrFiles, entriesFromDrop } from '../../lib/libraryDrop';
+import { LIBRARY_ID_MIME, MIDI_ID_MIME, STEM_ID_MIME, STEM_SONG_MIME, dropHasLibraryOrFiles, entriesFromDrop } from '../../lib/libraryDrop';
 import { magnetStart, magnetTargetsFor } from '../../lib/timelineMagnet';
 import { useVstStore } from '../../state/vstStore';
+import { useVstParamStore } from '../../state/vstParamStore';
 import {
   bounceIsChunkSafe, useRenderJobs,
   type RenderJob, type RenderJobKind, type RenderJobResult, type RenderJobSeed,
 } from '../../state/renderJobs';
 import { useAppUiStore } from '../../state/appUiStore';
-import { useVstEditorStore } from '../../state/vstEditorStore';
+import { captureLiveVstStates, useVstEditorStore } from '../../state/vstEditorStore';
 import type { ChainEntry, VstNode } from '../../state/effectChainStore';
-import type { Vst3PluginInfo } from '../../lib/vstClient';
+import { processFileThroughVst, renderInstrumentTrack, type Vst3PluginInfo } from '../../lib/vstClient';
+import { printedStemSec, printsThroughHost, renderWithInserts, type InsertPrintResult, type VstHop } from '../../lib/render/insertPrint';
 import { getEngineCtx, getMasterGain, usePlayerStore } from '../../state/playerStore';
 import { usePianoRollStore } from '../../state/pianoRollStore';
-import { clipRenderInput, clipRollLoad } from '../../lib/rollClip';
-import { midiEventsToMeterMap, roundUpToBar } from '../../lib/meterMap';
+import { clipPartsLoad } from '../../lib/rollClip';
+import { midiClipPlacedReport, placeMidiFileClip } from '../../lib/midiClipPlace';
+import { MidiClipNotes } from './MidiClipNotes';
+import { tempoSpan } from '../../lib/rollTempo';
 import { GM_NAMES, gmShortName } from '../../lib/gmInstruments';
-import { useSoundfontStore, ensureSoundfontReady, isSoundfontActive, getActiveProgram } from '../../lib/soundfontEngine';
-import { renderStepNotesToBlob } from '../../lib/midiSynth';
+import { useSoundfontStore, ensureSoundfontReady, getGlobalVoice } from '../../lib/soundfontEngine';
+import {
+  GM_DRUM_KITS,
+  clipBank,
+  clipVoice,
+  drumKitName,
+  isPercussionTrack,
+} from '../../lib/clipProgram';
+import { anyLiftedVoice } from '../../lib/soundbankGain';
+import { safetyLimiterFor } from '../../lib/synthOutputStage';
+import { DEFAULT_VOICE_VALUE, parseVoiceValue, voiceValue } from '../../lib/voiceOptions';
+import { BUNDLED_BANK_ID, instrumentRefValue, parseInstrumentRefValue, presetName, type InstrumentRef } from '../../lib/bankRegistry';
+import { BankPresetOptions, isBankPreset, useSoundBanks } from './bankPresetOptions';
+import { TuningControl } from './TuningControl';
+import { TrackMidiOut } from './TrackMidiOut';
+import { DROP_RENDER_FIELDS, hasMidiNotes, midiRenderSig, midiRenderState, midiRenderStateText, type MidiRenderState } from '../../lib/midiRender';
+import { importMidiBytesAsTracks } from '../../lib/midiImportTracksApp';
 import { parseMidi } from '../../utils/midi';
-import type { PianoNote } from '../../state/pianoRollStore';
+import { EditorBpmField } from './EditorBpmField';
+import { EditTimeMapPanel, type TimeMapFocus } from './EditTimeMapPanel';
+import { NewMidiPartDialog } from './NewMidiPartDialog';
+import { editMeterFlags, editRulerBars, editTempoAtSec, editTempoFlags } from '../../lib/editTimeMap';
+import { hasTempoChanges } from '../../lib/rollTempo';
 import { LibraryPicker, type LibraryPick, type LibraryPickerTab } from './LibraryPicker';
 import {
   addToTrackGroupLabel,
@@ -83,7 +118,8 @@ import { useGenerateParamsStore } from '../../state/generateParamsStore';
 import { classifyModelGate } from '../../lib/modelDownloadClient';
 import { setLocalOnly } from '../../lib/storageClient';
 import { requireFeature } from '../../notices/featureGateStore';
-import { logError, logInfo } from '../../state/logStore';
+import { logError, logInfo, logWarn } from '../../state/logStore';
+import { humanizeTracks, type SectionHumanizeStrength } from '../../state/editorTools';
 import { saveFile } from '../../lib/saveFile';
 import { dirnameOf, basenameOf } from '../../lib/placesClient';
 import {
@@ -117,8 +153,8 @@ import { useEditThemeStore } from '../../state/editThemeStore';
 import { TimelineGridLayer } from './TimelineGridLayer';
 import { TimelinePrefsPanel } from './TimelinePrefsPanel';
 import {
-  ZOOM_FOLLOW_HOLD_MS, ZOOM_STEP_FACTOR, clipChromeLayout, createZoomCoalescer, fitProjectZoom, fitRangeZoom,
-  followHoldActive, localViewportWidth, planZoom, resolveAnchorSec, rulerBarLabels, rulerTimeTicks, shouldRescrollAfterZoom,
+  ZOOM_FOLLOW_HOLD_MS, ZOOM_STEP_FACTOR, RULER_BAR_LABEL_MIN_PX, clipChromeLayout, createZoomCoalescer, fitProjectZoom, fitRangeZoom,
+  followHoldActive, localViewportWidth, planZoom, resolveAnchorSec, rulerReadoutSpanPx, rulerTimeTicks, shouldRescrollAfterZoom, timeLabelUnderReadout,
   spanOfClips, viewportWindowSec, wheelDispatch, type ZoomAnchor, type ZoomCoalescer,
 } from './timelineZoom';
 import {
@@ -126,15 +162,20 @@ import {
   highlightClearDecision, hitTestClipRects,
   inpaintFromRange, rangeSplitPlan, rulerDragRange, type RangeMenuAction,
 } from './timelineInteraction';
-import { alignedStart, beatMatchPlan, firstBeatInClip } from '../../lib/beatMatch';
+import { clipKnownBpm, runBeatMatch, runTimePitch, type TimePitchRenderer } from '../../lib/beatMatchRun';
+import { linkSongTime, stemsSongTime } from '../../lib/songTimeLink';
+import { SongTempoDialog } from './SongTempoDialog';
 import { ContextMenu, useContextMenu, type ContextMenuItem, type ContextMenuPosition } from '../ui/ContextMenu';
 import { RenderRangeDialog } from '../render/RenderRangeDialog';
 import { SurfacePlayKey } from '../ui/SurfacePlayKey';
 import { StemsRunModal, type StemsRunOptions } from '../library/StemsRunModal';
 import { ExportDialog } from './ExportDialog';
-import type { ExportRenderItem, ExportRenderPlan } from '../../lib/render/exportDialogModel';
-import { EffectWindowsHost, FxChainList, openEffectWindow, type EffectWindowOrigin, type FxScope } from './EffectWindows';
-import { browserPopoverEnv, popoverMaxHeight, sameLayout, watchPopover, type PopoverLayout } from '../../lib/popoverPlacement';
+import type { ExportRenderItem, ExportRenderPlan, MidiExportItem } from '../../lib/render/exportDialogModel';
+import { exportArrangementMidi } from '../../lib/arrangementMidiApp';
+import { EffectWindowsHost, FxChainList, chainInState, effectEntryLabel, openEffectWindow, openVstEditorForScope, useEffectWindowStore, type EffectWindowOrigin, type FxScope } from './EffectWindows';
+import { VstAutomationPicker } from './VstAutomationPicker';
+import { PopoverPortal } from './PopoverPortal';
+import { pressClosesFxPopups } from '../../lib/fxPopupDismiss';
 import { useTrackFxRackStore, type TrackFxRackAnchor } from '../../state/trackFxRackStore';
 import { ensureStems, listStems, type StemRef } from '../../lib/djStems';
 import { clipEditKind, isMidiClip } from '../../lib/clipEditTarget';
@@ -151,6 +192,8 @@ import { useFeatureToggleStore } from '../../state/featureToggleStore';
 import { punchWindowFrom, useRecordingPrefs, useRecordingStore, type RecordingStatus } from '../../state/recordingStore';
 import type { LevelFrame } from '../../lib/recordingEngine';
 import { SurfaceAudio } from './IoDeviceSelect';
+import { acquireObjectUrl } from '../../lib/sharedObjectUrl';
+import { handleEngineElsewhere } from '../../lib/magentaElsewhere';
 
 const TRACK_HEADER_PX = 180;
 
@@ -170,6 +213,8 @@ const ADD_ENTRY_ICON: Record<AddToTrackEntry['id'], React.ReactNode> = {
   'audio-system': <FolderOpen className="w-3 h-3" />,
   'midi-library': <Music className="w-3 h-3" />,
   'midi-system': <FolderOpen className="w-3 h-3" />,
+  'midi-tracks': <Rows3 className="w-3 h-3" />,
+  'midi-empty': <Piano className="w-3 h-3" />,
   paste: <Copy className="w-3 h-3" />,
   'new-track': <Plus className="w-3 h-3" />,
 };
@@ -236,6 +281,9 @@ export function applyAllStemsInsert(
   const live = useEditorStore.getState().clips.find((c) => c.id === clipId);
   if (!live) return null;
   const specs = stemTrackSpecs(live.label, live.color, STEM_TRACK_COLORS, decoded.map((d) => d.ref));
+  // The stems are the time of the entry they were separated from (the parent's
+  // library entry), so each is tied to that song's analysis.
+  const songTime = stemsSongTime(live, live.libraryEntryId);
   beginUndoStep();
   const store = useEditorStore.getState();
   const folderId = store.addTrack({ name: stemsFolderName(live.label), isFolder: true, collapsed: false });
@@ -254,6 +302,7 @@ export function applyAllStemsInsert(
       gain: live.gain,
       fadeInSec: live.fadeInSec,
       fadeOutSec: live.fadeOutSec,
+      ...(songTime ? { songTime: { ...songTime } } : {}),
     });
     store.cachePeaks(newClipId, peaks);
   }
@@ -291,38 +340,6 @@ const preventSelectStart = (e: Event): void => e.preventDefault();
 // Preview routes through the shared engine context so the visualizer sees it too.
 
 // --- WAV encoder for the offline mixdown output. ---
-
-/**
- * Tiny silent WAV placeholder used when creating large MIDI clips. The real
- * bounced audio is rendered asynchronously after the editable MIDI clip appears,
- * so users are not stuck waiting on an OfflineAudioContext + peak extraction.
- */
-const silentWavBlob = (): Blob => {
-  const sampleRate = 44100;
-  const channels = 1;
-  const samples = Math.ceil(sampleRate * 0.1);
-  const bytesPerSample = 2;
-  const dataBytes = samples * channels * bytesPerSample;
-  const buffer = new ArrayBuffer(44 + dataBytes);
-  const view = new DataView(buffer);
-  const writeStr = (off: number, s: string) => {
-    for (let i = 0; i < s.length; i += 1) view.setUint8(off + i, s.charCodeAt(i));
-  };
-  writeStr(0, 'RIFF');
-  view.setUint32(4, 36 + dataBytes, true);
-  writeStr(8, 'WAVE');
-  writeStr(12, 'fmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, channels, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * channels * bytesPerSample, true);
-  view.setUint16(32, channels * bytesPerSample, true);
-  view.setUint16(34, 16, true);
-  writeStr(36, 'data');
-  view.setUint32(40, dataBytes, true);
-  return new Blob([buffer], { type: 'audio/wav' });
-};
 
 /**
  * Decode an audio Blob, extract the portion [offsetSec, offsetSec+durationSec],
@@ -399,6 +416,13 @@ const cropAudioBlob = async (
        against.
 ──────────────────────────────────────────────────────────────────────────── */
 
+// The MIDI render queue's real renderer, peak scan, picker, warm-up and live
+// plan (state/appMidiRenderer). App.tsx sets them when the app loads; this
+// module sets them again when it loads, which is before any bounce job can run
+// (the render runner reaches its job functions through this module), so a
+// surface that mounts EDIT without App has them too.
+configureAppMidiRenderQueue();
+
 /**
  * The nine fields `lib/renderCore` reads for a bounce: the document — clips,
  * tracks, the master rack, the automation lanes, and (since T14) the routing
@@ -410,20 +434,135 @@ const cropAudioBlob = async (
  *
  * Read from the store when the JOB RUNS, not when it was enqueued: a job that
  * waited behind another renders the document it actually starts against.
+ *
+ * A piano-roll clip may hold no render (lib/midiRender): it plays live and is
+ * rendered here, before the graph is built. Every MIDI clip in `scope` without
+ * a current render goes through the MIDI render queue one clip at a time
+ * (state/midiRenderQueue clipsWithMidiAudio); a stale cache is re-rendered and
+ * kept, and a clip with none is rendered for this bounce only. A job called off
+ * while those renders run stops before the next one (`isCancelled`), and the
+ * job drops its result as it always has. `release` frees the decoded audio of
+ * the renders made for this bounce only; every job calls it once its bounce is
+ * done, since the decode cache holds a buffer until someone says it is gone.
  */
-const currentRenderDeps = (): RenderDeps => {
+interface BounceDeps extends RenderDeps {
+  /** The master VST chain, read with the rest of the document: it prints
+   *  after the master rack (lib/render/insertPrint). */
+  masterVstChain: ChainEntry[];
+  release: () => void;
+}
+
+/** True when a MIDI clip the bounce of `scope` plays sounds a sound bank preset its playback gain lifts above unity. */
+const liftedVoiceIn = (clips: readonly AudioClip[], tracks: readonly EditorTrack[], scope: BounceScope): boolean => {
+  const global = getGlobalVoice();
+  const byId = new Map(tracks.map((t) => [t.id, t]));
+  return anyLiftedVoice(
+    clipsInScope([...clips], scope)
+      .filter((c) => !c.muted && isMidiClip(c))
+      .map((c) => clipVoice(c, byId.get(c.trackId), global)),
+  );
+};
+
+const currentRenderDeps = async (scope: BounceScope, isCancelled: () => boolean = () => false): Promise<BounceDeps> => {
+  // A track whose instrument slot holds a VST3 prints its MIDI through that
+  // plugin (lib/renderCore printInstrumentTracks), so its clips skip the
+  // soundfont render. An external-only track's MIDI clips play on its MIDI out
+  // device and are left out of the bounce (lib/renderCore isExternalMidiClip),
+  // so they skip it too.
+  const before = useEditorStore.getState();
+  const instrumentTracks = new Set(instrumentTracksInScope(before.clips, before.tracks, scope).map((t) => t.id));
+  const midi = await clipsWithMidiAudio(
+    (c) =>
+      clipsInScope([c], scope).length > 0 &&
+      !(instrumentTracks.has(c.trackId) && isInstrumentClip(c)) &&
+      !isExternalMidiClip(c, useEditorStore.getState().tracks),
+    (n, total, label) => logInfo('editor', `Rendering MIDI for the bounce: ${n} of ${total} (${label})`),
+    isCancelled,
+  );
   const st = useEditorStore.getState();
+  let print: InstrumentPrint;
+  try {
+    print = await printInstrumentTracks({ ...st, clips: midi.clips }, scope, renderInstrumentTrack, {
+      global: getGlobalVoice(),
+      sampleRate: BOUNCE_SAMPLE_RATE,
+      isCancelled,
+      onProgress: (n, total, name) => logInfo('editor', `Printing VST instruments for the bounce: ${n} of ${total} (${name})`),
+      onWarning: (name, w) => logWarn('editor', `VST instrument on ${name}: ${w}`),
+    });
+  } catch (e) {
+    midi.release();
+    throw e;
+  }
   return {
-    clips: st.clips,
+    clips: print.clips,
     tracks: st.tracks,
     masterFxChain: st.masterFxChain,
+    masterVstChain: st.masterVstChain,
     automationLanes: st.automationLanes,
     routing: st.routing,
     buses: st.buses,
     decode: decodeClipBlob,
     buildChain: buildEffectChain,
     scheduleSources: liveMixer.scheduleClipSources,
+    // A MIDI clip on a lifted sound bank preset: the bounce's master goes out through the safety limiter.
+    ...(liftedVoiceIn(print.clips, st.tracks, scope) ? { safetyLimiter: safetyLimiterFor } : {}),
+    release: () => {
+      midi.release();
+      for (const blob of print.printed) releaseDecoded(blob);
+    },
   };
+};
+
+/** One plugin hop of an insert print: `/api/vst/process-file` with the
+ *  entry's captured state, the host that captured it and the automation on its
+ *  parameters. What the plugin did not take goes to the LOG, and a failure
+ *  names the plugin and where it sits. */
+const printHop: VstHop = async (wav, entry, where, automation) => {
+  const vst = entry.vst as VstNode;
+  const plugin = vst.plugin_name || entry.label || 'VST3';
+  logInfo(
+    'editor',
+    automation.length > 0
+      ? `Printing ${plugin} on ${where} with ${automation.length} automated parameter${automation.length === 1 ? '' : 's'}…`
+      : `Printing ${plugin} on ${where}…`,
+  );
+  try {
+    return await processFileThroughVst(wav, vst, 'insert-print.wav', {
+      onWarning: (w) => logWarn('editor', `${plugin} on ${where}: ${w}`),
+      automation,
+    });
+  } catch (e) {
+    throw new Error(`${plugin} on ${where} could not be printed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+};
+
+/**
+ * Bounce `request` over `deps` with every VST3 insert on every track, every
+ * bus and the master VST chain printed in its place (lib/render/insertPrint),
+ * then free the renders and prints made for it alone. Null when it was called
+ * off part way.
+ */
+const bounceWithInserts = async (
+  request: BounceRequest,
+  deps: BounceDeps,
+  isCancelled: () => boolean,
+  onProgress?: (done: number, total: number) => void,
+): Promise<InsertPrintResult | null> => {
+  const prints: Blob[] = [];
+  try {
+    return await renderWithInserts(request, deps, {
+      hop: printHop,
+      masterVstChain: deps.masterVstChain,
+      isCancelled,
+      onProgress,
+      onPrinted: (wav) => prints.push(wav),
+      // The plugin's own name for an automated parameter, as its live host listed it.
+      paramName: (entryId, index) => useVstParamStore.getState().lists[entryId]?.find((p) => p.index === index)?.name,
+    });
+  } finally {
+    deps.release();
+    for (const wav of prints) releaseDecoded(wav);
+  }
 };
 
 /** COMMIT EDIT's bounce, and the master half of a VST freeze. Everything: the
@@ -437,34 +576,42 @@ export const mixdownRequest = (): BounceRequest => ({
   float32: false,
 });
 
-/** Send Selection to Init. No inserts and no automation, but the track mix DOES
- *  apply — a mashup sent to Init should sound like what the user balanced on the
- *  timeline. Solo is ignored: this bounces exactly what was selected. */
+/** Send Selection to Init: the picked clips as they play. Each track's rack
+ *  and VST3 inserts, the buses the graph routes them through, the master rack
+ *  and the master VST chain, the automation and the track mix
+ *  (lib/render/bounceWalksMix). Solo is ignored: this bounces exactly what was
+ *  selected. The export dialog's clip selection asks for the same
+ *  (exportDialogModel). */
 export const selectionRequest = (clipIds: string[]): BounceRequest => ({
   scope: { kind: 'selection', clipIds },
   sampleRate: BOUNCE_SAMPLE_RATE,
-  includeFx: false,
-  includeAutomation: false,
+  includeFx: true,
+  includeAutomation: true,
   includeTrackMix: true,
   float32: false,
 });
 
 /**
- * A track stem: the track's RAW audio through its own rack — no automation, and
- * no track volume / pan / mute / solo, because the timeline plays the printed
- * stem back through the fader it was already going through. Hosted VST3 entries
- * are stripped by the core and applied on the backend after.
+ * A track stem: the track's RAW audio through its own rack, with the automation
+ * of that rack's parameters baked in, and no track volume / pan / mute / solo,
+ * because the timeline plays the printed stem back through the fader it was
+ * already going through (a volume or pan lane is a lane on that fader, and the
+ * render applies those only with the track mix). The rack's lanes have to be
+ * in the stem: a freeze empties the live rack, so nothing else plays them.
+ * Hosted VST3 entries print on the backend at their place in the chain, their
+ * parameters moving as their lanes say (lib/render/insertPrint).
  *
- * `/api/vst/process-file` answers in float precisely so a chain does not
- * requantize between stages; encoding the input at 16 bits would put the loss
- * back at every hop. With no plugins the stem goes straight to the timeline,
- * where 16-bit at half the size is the right answer.
+ * `/api/vst/process-file` answers in float, and every hop is sent in float, so
+ * a chain does not requantize between stages. `float32` is how the finished
+ * stem is encoded: float when a plugin printed into it, since 16 bits would put
+ * the loss back once at the end. With no plugins the stem goes straight to the
+ * timeline, where 16-bit at half the size is the right answer.
  */
 export const stemRequest = (trackId: string, hasHostedVsts: boolean): BounceRequest => ({
   scope: { kind: 'track', trackId },
   sampleRate: BOUNCE_SAMPLE_RATE,
   includeFx: true,
-  includeAutomation: false,
+  includeAutomation: true,
   includeTrackMix: false,
   float32: hasHostedVsts,
 });
@@ -520,41 +667,12 @@ const JOB_NOUN: Record<RenderJobKind, string> = {
  * `OfflineAudioContext.startRendering()` exposes no checkpoint and no abort, so
  * a running mixdown or selection bounce cannot be stopped — only a queued one.
  * The freeze/stem flows hop through the backend one plugin at a time and check
- * between hops, so cancelling one of those really does stop it.
+ * between hops, so cancelling one of those really does stop it. A mixdown, an
+ * export or a selection bounce that prints a VST3 insert has the same stages,
+ * and says so by reporting progress (`RenderJobsPill` reads that as
+ * cancellable too).
  */
 const STAGED_KINDS: readonly RenderJobKind[] = ['stem', 'freeze'];
-
-/** One `/api/vst/process-file` hop. The stem and the frozen master both print
- *  their plugin chain this way, in signal-chain order, one call per node. */
-const processThroughVst = async (file: File, vst: VstNode, name: string): Promise<File> => {
-  const form = new FormData();
-  form.append('audio', file);
-  form.append('plugin_path', vst.plugin_path);
-  form.append('params', '{}');
-  // The captured plugin state. Without it every plugin rendered at its factory
-  // defaults, silently discarding whatever the user dialled in through the
-  // plugin's native GUI.
-  if (vst.raw_state) form.append('raw_state', vst.raw_state);
-  // ...and WHICH host captured it. A VST3 state blob does not survive the trip
-  // between theDAW's live host and the pedalboard renderer (measured), so a
-  // state our host wrote has to be rendered back through our host. Only that
-  // case is sent: absent means the pedalboard path the backend has always
-  // taken, so every old project and every older backend behaves identically.
-  if (vst.state_host === 'thedaw') form.append('state_host', 'thedaw');
-  const res = await fetch('/api/vst/process-file', { method: 'POST', body: form });
-  if (!res.ok) {
-    // Surfaced as the backend words it, and NOT retried through pedalboard: a
-    // silent fall back would print a state that host cannot read and report a
-    // clean render of the wrong sound.
-    let detail = `HTTP ${res.status}`;
-    try {
-      const j = (await res.json()) as { detail?: string };
-      if (j.detail) detail = j.detail;
-    } catch { /* non-JSON */ }
-    throw new Error(detail);
-  }
-  return new File([await res.blob()], name, { type: 'audio/wav' });
-};
 
 /** The disk destination the last SAVED mixdown landed on (D18), or `null`
  *  before the first one this session, or after one that was cancelled or
@@ -604,6 +722,7 @@ const setMixdownJobExplicitName = (jobId: string, explicitName: boolean): void =
  *  entry and the Save As that used to follow the `await` in `commitEdit`. */
 const runMixdownJob = async (
   job: RenderJob,
+  onProgress: (stage: number, total: number) => void,
   isCancelled: () => boolean,
 ): Promise<RenderJobResult> => {
   // Captured at the top, before the (possibly long) render/save below, so it
@@ -615,11 +734,17 @@ const runMixdownJob = async (
   const st = useEditorStore.getState();
   const start = performance.now();
   logInfo('editor', `Mixing ${st.clips.length} clips on ${st.tracks.length} tracks…`);
-  const rendered = await renderBounce(job.request, currentRenderDeps());
+  // A plugin dialled in live prints at the state it is at now.
+  await captureLiveVstStates();
+  const mixDeps = await currentRenderDeps(job.request.scope, isCancelled);
+  // Called off while its MIDI clips rendered: nothing is bounced.
+  if (isCancelled()) { mixDeps.release(); return {}; }
+  const printed = await bounceWithInserts(job.request, mixDeps, isCancelled, onProgress);
+  // Called off while the context was rendering or between plugin hops. Nothing
+  // has been written yet, so stopping here really does stop it.
+  if (!printed || isCancelled()) return {};
+  const rendered = printed.buffer;
   const blob = encodeBounce(rendered, job.request);
-  // Called off while the context was rendering. Nothing has been written yet,
-  // so stopping here really does stop it — the buffer is simply dropped.
-  if (isCancelled()) return {};
   const title = job.label;
   await useLibraryStore.getState().importEntry({
     blob,
@@ -663,17 +788,24 @@ const runMixdownJob = async (
   return { blob, durationSec: rendered.duration };
 };
 
-/** Send Selection to Init: bounce the picked clips, hand the file to MAKE's
- *  params store, and show MAKE. */
+/** Send Selection to Init: bounce the picked clips with every VST3 insert in
+ *  their path printed (`bounceWithInserts`), hand the file to MAKE's params
+ *  store, and show MAKE. */
 const runSelectionJob = async (
   job: RenderJob,
+  onProgress: (stage: number, total: number) => void,
   isCancelled: () => boolean,
 ): Promise<RenderJobResult> => {
   const { scope } = job.request;
   const ids = scope.kind === 'selection' ? scope.clipIds : [];
-  const rendered = await renderBounce(job.request, currentRenderDeps());
+  // A plugin dialled in live prints at the state it is at now.
+  await captureLiveVstStates();
+  const selectionDeps = await currentRenderDeps(scope, isCancelled);
+  if (isCancelled()) { selectionDeps.release(); return {}; }
+  const printed = await bounceWithInserts(job.request, selectionDeps, isCancelled, onProgress);
+  if (!printed || isCancelled()) return {};
+  const rendered = printed.buffer;
   const blob = encodeBounce(rendered, job.request);
-  if (isCancelled()) return {};
   // Resolved AFTER the render, from the same document `renderBounce` just read,
   // so the labels describe what was actually bounced rather than what was
   // selected when the button was pressed.
@@ -752,7 +884,7 @@ export const deliverExport = async (
 
 /**
  * The export dialog's own render (T25c finding 5): bounce, encode, deliver —
- * the same `renderBounce` + `encodeBounce` every job kind uses, run under the
+ * the same `bounceWithInserts` + `encodeBounce` every job kind uses, run under the
  * QUEUE rather than called directly, so an export gets the FIFO serialisation
  * every other render gets (two `OfflineAudioContext`s never compete), a job
  * pill, a real cancel, and `runRenderJob`'s shared catch (toast + `logError`)
@@ -764,17 +896,28 @@ export const deliverExport = async (
  * and switch tabs — reusing either kind here would silently misroute or
  * ignore what the dialog actually asked for. `export` runs the bounce and
  * nothing else, then delivers exactly where `item.destination` says.
+ *
+ * The bounce prints every VST3 insert the request's fidelity puts in the path
+ * (`bounceWithInserts`): each track's and each bus's, in chain order, and the
+ * master VST chain after the master rack. The buffer stays float through every
+ * plugin hop and is encoded once, in the format the dialog chose.
  */
 const runExportJob = async (
   job: RenderJob,
+  onProgress: (stage: number, total: number) => void,
   isCancelled: () => boolean,
 ): Promise<RenderJobResult> => {
   if (job.destination === undefined) {
     throw new Error(`${job.label}: export job carries no destination`);
   }
-  const rendered = await renderBounce(job.request, currentRenderDeps());
+  // A plugin dialled in live prints at the state it is at now.
+  await captureLiveVstStates();
+  const exportDeps = await currentRenderDeps(job.request.scope, isCancelled);
+  if (isCancelled()) { exportDeps.release(); return {}; }
+  const printed = await bounceWithInserts(job.request, exportDeps, isCancelled, onProgress);
+  if (!printed || isCancelled()) return {};
+  const rendered = printed.buffer;
   const blob = encodeBounce(rendered, job.request);
-  if (isCancelled()) return {};
   await deliverExport(blob, rendered.duration, {
     label: job.label,
     kind: job.exportItemKind ?? 'mixdown',
@@ -837,28 +980,43 @@ export const runExportPlanItem = async (item: ExportRenderItem): Promise<void> =
   });
 };
 
+/** A MIDI-format export (lib/arrangementMidi): the arrangement's notes written
+ *  and saved, no render; a refusal (no notes, a cancelled Save As) is shown as
+ *  the render failures are. */
+export const runMidiExportItem = async (item: MidiExportItem): Promise<void> => {
+  const outcome = await exportArrangementMidi({ scope: item.scope, range: item.rangeSec, name: item.label });
+  if (!outcome.ok) {
+    logWarn('editor', outcome.error);
+    requireFeature({ id: 'render:failed:midi', kind: 'error', title: 'MIDI export', message: outcome.error, autoDismissMs: 10000 });
+  }
+};
+
 /** Fires every item in an export-dialog plan. Each item runs independently —
  *  one stem failing (logged by `runRenderJob`'s own catch, for the two kinds
  *  that go through the queue) does not stop the others. */
 export const runExportPlan = (plan: ExportRenderPlan): void => {
   for (const item of plan.items) void runExportPlanItem(item);
+  for (const item of plan.midiItems) void runMidiExportItem(item);
 };
 
 /**
- * A freeze, master or per-track — structurally one thing: bounce offline, print
- * the hosted VST3 chain on the backend one plugin at a time, then apply.
+ * A freeze, master or per-track — structurally one thing: bounce offline with
+ * every hosted VST3 insert printed in its place (`bounceWithInserts`), then
+ * apply.
  *
  * `job.trackId` is what tells them apart. With one, this is a track freeze: the
- * stem's own rack, a peaks pass, and `freezeTrack`. Without one, it is the
- * master VST freeze: the full-fidelity master bounce through the master VST
- * chain into `frozenMaster`.
+ * stem's own rack, its plugins among its rack effects in the order the chain
+ * has them, a peaks pass, and `freezeTrack`. Without one, it is the master VST
+ * freeze: the full-fidelity master bounce, every track's and bus's plugins
+ * printed, then the master VST chain, into `frozenMaster`.
  *
  * `apply` is false for a bare `stem` job — the render and the print happen, the
  * timeline is not touched — which is the only difference between the two kinds.
  *
- * STAGES: 1 (the offline bounce) + one per plugin + 1 for the peaks pass a
- * printed stem needs. Those are the checkpoints a cancel is noticed at, and the
- * only real progress any render in this app can report (see `renderJobs`).
+ * STAGES: every render and every plugin hop of the print, + 1 for the peaks
+ * pass a printed stem needs. Those are the checkpoints a cancel is noticed at,
+ * and the only real progress any render in this app can report (see
+ * `renderJobs`).
  */
 const runStemJob = async (
   job: RenderJob,
@@ -866,77 +1024,77 @@ const runStemJob = async (
   isCancelled: () => boolean,
   apply: boolean,
 ): Promise<RenderJobResult> => {
-  const st = useEditorStore.getState();
   const { trackId } = job;
   const isTrack = trackId !== undefined;
-  const chain = isTrack
-    ? (st.tracks.find((t) => t.id === trackId)?.fxChain ?? [])
-      .filter((e) => e.enabled && e.effect === 'vst3' && e.vst)
-    : st.masterVstChain.filter((e) => e.enabled && e.vst);
-  // The request is REBUILT from the chain resolved just now, not taken as it
-  // was enqueued. `float32` is the one field that depends on the plugin chain,
-  // and a queued job can sit through the user adding a VST3 to the track —
-  // encoding that stem at 16 bits ahead of a backend hop would quantize it once
-  // for nothing. Rebuilt through the same tested builder the caller used, so
-  // the rule lives in exactly one place. The master branch is untouched: its
-  // bounce was always 16-bit and changing that would change fidelity.
-  const request = isTrack ? { ...job.request, float32: job.request.float32 || chain.length > 0 } : job.request;
-  const total = 1 + chain.length + (isTrack ? 1 : 0);
-  let stage = 0;
-  const step = (): void => { stage += 1; onProgress(stage, total); };
-
-  // The freeze signature is taken HERE rather than at enqueue: the queue may
-  // have held this job, and what the frozen master is a render OF is the
-  // document the bounce below is about to read.
-  const sig = isTrack ? '' : freezeSignature({
-    clips: st.clips,
-    tracks: st.tracks,
-    masterFxChain: st.masterFxChain,
-    masterVstChain: st.masterVstChain,
-    bpm: st.bpm,
-  });
-  // Measured from the SAME snapshot the bounce below reads, as the stem
-  // renderer always did. The master branch reports the rendered buffer's own
-  // duration instead and never looks at this.
-  const durationSec = isTrack ? renderExtentSec(st.clips, request.scope) : 0;
 
   // A track freeze replaces what the transport is playing, so it stops first.
   // The master freeze does not: re-rendering a stale frozen master while the
   // live mix plays is a normal thing to do, and it never did stop it.
   if (isTrack && apply) usePlayerStore.getState().stop();
 
-  const rendered = await renderBounce(request, currentRenderDeps());
+  // A plugin dialled in live prints at the state it is at now.
+  await captureLiveVstStates();
+  const deps = await currentRenderDeps(job.request.scope, isCancelled);
+  if (isCancelled()) { deps.release(); return {}; }
+  // The request is REBUILT from the chain resolved just now, not taken as it
+  // was enqueued. `float32` is the one field that depends on the plugin chain,
+  // and a queued job can sit through the user adding a VST3 to the track —
+  // encoding that stem at 16 bits after a backend hop would quantize it once
+  // for nothing. Rebuilt through the same tested builder the caller used, so
+  // the rule lives in exactly one place.
+  const hosted = isTrack && (deps.tracks.find((t) => t.id === trackId)?.fxChain ?? []).some(printsThroughHost);
+  const request = isTrack ? { ...job.request, float32: job.request.float32 || hosted } : job.request;
+  // The freeze signature is taken HERE rather than at enqueue: the queue may
+  // have held this job, and what the frozen master is a render OF is the
+  // document the bounce below is about to read. That is the document as it
+  // stands after its MIDI clips rendered: a stale cached render the renders
+  // just replaced is not an edit, and a signature taken before them would call
+  // the new frozen master stale the moment it landed.
+  const now = useEditorStore.getState();
+  const sig = isTrack ? '' : documentFreezeSignature(now, getGlobalVoice());
+  // Measured from the SAME clips the bounce below reads (its MIDI clips with
+  // their renders, ring-out included), as the stem renderer always did. The
+  // master branch reports the rendered buffer's own duration instead and never
+  // looks at this.
+  const durationSec = isTrack ? renderExtentSec(deps.clips, request.scope) : 0;
+  // The peaks pass is one stage more than the print reports.
+  const extra = isTrack ? 1 : 0;
+  let total = 1 + extra;
+  const printed = await bounceWithInserts(request, deps, isCancelled, (done, of) => {
+    total = of + extra;
+    onProgress(done, total);
+  });
+  if (!printed || isCancelled()) return {};
+  const rendered = printed.buffer;
   const fileName = isTrack ? 'track-stem.wav' : 'edit-master.wav';
-  let file = new File([encodeBounce(rendered, request)], fileName, { type: 'audio/wav' });
-  step();
-
-  for (const node of chain) {
-    if (isCancelled()) return {};
-    file = await processThroughVst(file, node.vst as VstNode, fileName);
-    step();
-  }
+  // How the finished file is encoded, once. A freeze lands on the timeline and
+  // keeps float wherever a plugin printed into it. A stem the export dialog
+  // asked for (`apply` false) is written in the format the dialog chose.
+  const float32 = apply ? request.float32 || printed.hops > 0 : job.request.float32;
+  const file = new File([encodeBounce(rendered, { float32 })], fileName, { type: 'audio/wav' });
 
   if (!isTrack) {
-    if (isCancelled()) return {};
     if (apply) {
       useEditorStore.getState().setFrozenMaster({ blob: file, sig });
-      logInfo('editor', `VST freeze rendered through ${chain.length} plugin(s).`);
+      logInfo('editor', `VST freeze rendered through ${printed.hops} plugin hop(s).`);
     }
     return { blob: file, durationSec: rendered.duration };
   }
 
+  // The clips' extent, or the whole print when a plugin rang out past them.
+  const heldSec = printedStemSec(durationSec, rendered);
   let peaks: Float32Array | undefined;
   if (apply) {
     ({ peaks } = await computePeaks(file, 240));
   }
-  step();
+  onProgress(total, total);
   if (isCancelled()) return {};
   if (apply) {
-    useEditorStore.getState().freezeTrack(trackId, { audioBlob: file, durationSec, peaks });
+    useEditorStore.getState().freezeTrack(trackId, { audioBlob: file, durationSec: heldSec, peaks });
     liveMixer.reactivate();
     logInfo('editor', 'Track frozen — VST FX printed into the stem.');
   }
-  return { blob: file, durationSec: apply ? durationSec : rendered.duration, peaks };
+  return { blob: file, durationSec: apply ? heldSec : rendered.duration, peaks };
 };
 
 /**
@@ -955,9 +1113,9 @@ export async function runRenderJob(
   isCancelled: () => boolean,
 ): Promise<RenderJobResult> {
   try {
-    if (job.kind === 'mixdown') return await runMixdownJob(job, isCancelled);
-    if (job.kind === 'selection') return await runSelectionJob(job, isCancelled);
-    if (job.kind === 'export') return await runExportJob(job, isCancelled);
+    if (job.kind === 'mixdown') return await runMixdownJob(job, onProgress, isCancelled);
+    if (job.kind === 'selection') return await runSelectionJob(job, onProgress, isCancelled);
+    if (job.kind === 'export') return await runExportJob(job, onProgress, isCancelled);
     if (job.kind === 'stem' || job.kind === 'freeze') {
       return await runStemJob(job, onProgress, isCancelled, job.kind === 'freeze');
     }
@@ -1003,7 +1161,7 @@ const RenderJobsPill: React.FC = () => {
   if (!live) {
     return (
       <div className="flex items-center gap-1.5 rounded border border-white/10 bg-black/40 px-2 py-0.5">
-        <span className="font-mono text-[9px] text-zinc-500 tabular-nums">
+        <span className="text-xs font-bold text-zinc-500 tabular-nums">
           {finishedCount} render{finishedCount === 1 ? '' : 's'} finished
         </span>
         <button
@@ -1022,7 +1180,8 @@ const RenderJobsPill: React.FC = () => {
   const determinate = live.progress > 0;
   const unknowable = !determinate && live.chunkable === false;
   const pending = active ? queued.length : queued.length - 1;
-  const cancellable = live.status === 'queued' || STAGED_KINDS.includes(live.kind);
+  // A job that has reported a stage has checkpoints between its stages.
+  const cancellable = live.status === 'queued' || STAGED_KINDS.includes(live.kind) || determinate;
 
   return (
     <div
@@ -1030,7 +1189,7 @@ const RenderJobsPill: React.FC = () => {
       className="flex items-center gap-1.5 rounded border border-purple-500/30 bg-purple-500/10 px-2 py-0.5"
     >
       <Loader2 className={`w-3 h-3 text-purple-300 ${active ? 'animate-spin' : 'opacity-50'}`} />
-      <span className="font-mono text-[9px] text-purple-100 max-w-32 truncate" title={live.label}>
+      <span className="text-xs font-bold tabular-nums text-purple-100 max-w-32 truncate" title={live.label}>
         {live.label}
       </span>
       <progress
@@ -1050,7 +1209,7 @@ const RenderJobsPill: React.FC = () => {
           onClick={() => cancel(queued[queued.length - 1].id)}
           aria-label="Cancel the last queued render"
           title="Cancel the render at the back of the queue"
-          className="font-mono text-[9px] text-purple-300/70 tabular-nums rounded px-1 hover:text-white hover:bg-white/10"
+          className="text-xs font-bold text-purple-300/70 tabular-nums rounded px-1 hover:text-white hover:bg-white/10"
         >
           +{pending} queued
         </button>
@@ -1210,7 +1369,7 @@ const TrackArmButton: React.FC<{
       {counting && (
         <span
           aria-hidden="true"
-          className="font-mono text-[8px] uppercase tracking-wider text-red-400 shrink-0"
+          className="text-xs font-bold uppercase tracking-wider text-red-400 shrink-0"
         >
           count-in
         </span>
@@ -1262,8 +1421,9 @@ const TrackInputMeter: React.FC<{ trackId: string; trackName: string }> = ({ tra
 /**
  * ClipWave — the DJ-style semantic waveform for a timeline audio clip. Renders
  * only the clip's trim window of its source audio (viewport mapped from
- * offsetIntoSource/sourceDuration). Owns one object URL per clip, revoked on
- * unmount. No per-clip playhead — the timeline draws a global one over clips.
+ * offsetIntoSource/sourceDuration). Shares one object URL per source Blob
+ * (`lib/sharedObjectUrl`), revoked a few seconds after the last clip using it
+ * unmounts. No per-clip playhead — the timeline draws a global one over clips.
  *
  * `normalize={false}` (D16): the EDIT timeline draws every clip at its
  * ABSOLUTE amplitude, not scaled up to fill the lane by each clip's own
@@ -1276,22 +1436,27 @@ const TrackInputMeter: React.FC<{ trackId: string; trackName: string }> = ({ tra
  * The DJ decks (a different surface, a different job: cueing one track at a
  * time, not comparing levels across an arrangement) keep `SemanticWave`'s
  * own default of `true`.
+ *
+ * `showModeToggle={false}`: the clip body carries the trim handles, the fade
+ * grips and the inpaint drag target, and a narrow clip is all body. The
+ * colour mode toggle lives in the EDIT toolbar instead.
  */
 const ClipWave: React.FC<{ clip: AudioClip; height: number; selected: boolean }> = ({ clip, height, selected }) => {
-  // The object URL is minted INSIDE the effect that revokes it, so each mount
-  // owns exactly the URL its own cleanup tears down. Creating it in a useMemo
-  // and revoking it from a cleanup keyed on the same value is what left every
-  // clip blank in dev: StrictMode's mount -> cleanup -> remount revoked the URL
-  // before the remount handed that very same (now dead) blob: URL to
-  // SemanticWave, whose fetch then failed with "TypeError: Failed to fetch" and
-  // left the bin list empty. A fresh URL per mount survives the double-invoke.
+  // One object URL per source Blob, acquired inside the effect that releases
+  // it. The URL is the waveform decode cache's key, so a fresh URL per mount
+  // made every remount a second fetch and decode and filled the cache with
+  // keys nobody read again. Releasing only schedules the revoke: StrictMode's
+  // mount -> cleanup -> remount gets the same, still-live URL back (revoking
+  // on cleanup is what once left every clip blank with "Failed to fetch").
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
-    const objectUrl = URL.createObjectURL(clip.audioBlob);
-    setUrl(objectUrl);
+    // A MIDI clip with no render has no waveform; its notes are drawn instead.
+    if (!clip.audioBlob) { setUrl(null); return undefined; }
+    const shared = acquireObjectUrl(clip.audioBlob);
+    setUrl(shared.url);
     return () => {
-      setUrl((current) => (current === objectUrl ? null : current));
-      try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ }
+      setUrl((current) => (current === shared.url ? null : current));
+      shared.release();
     };
   }, [clip.audioBlob]);
   const dur = clip.sourceDuration > 0 ? clip.sourceDuration : clip.durationSec || 1;
@@ -1303,7 +1468,7 @@ const ClipWave: React.FC<{ clip: AudioClip; height: number; selected: boolean }>
   return (
     <div className="h-full w-full" style={{ opacity: selected ? 1 : 0.85 }}>
       {url && (
-        <SemanticWave audioUrl={url} height={height} viewportStart={viewportStart} viewportEnd={Math.max(viewportStart + 1e-4, viewportEnd)} transparentBg normalize={false} />
+        <SemanticWave audioUrl={url} height={height} viewportStart={viewportStart} viewportEnd={Math.max(viewportStart + 1e-4, viewportEnd)} transparentBg normalize={false} showModeToggle={false} />
       )}
     </div>
   );
@@ -1322,161 +1487,185 @@ const pushSeparator = (items: ContextMenuItem[]): void => {
   items.push({ type: 'separator' });
 };
 
-const MidiClipNotes: React.FC<{ clip: AudioClip; zoom: number; selected: boolean }> = ({ clip, zoom, selected }) => {
-  const notes = clip.sourcePianoRoll;
-  if (!notes || notes.length === 0) return null;
-  const bpm = clip.sourceBpm ?? 120;
-  const stepSec = 60 / Math.max(40, bpm) / 4;
-  const offset = clip.offsetIntoSource ?? 0;
-  const clipDur = clip.durationSec;
-
-  let lo = Infinity;
-  let hi = -Infinity;
-  for (const n of notes) {
-    if (n.note < lo) lo = n.note;
-    if (n.note > hi) hi = n.note;
-  }
-  if (!Number.isFinite(lo)) return null;
-  // One row per semitone in the used range, with a little headroom top/bottom.
-  lo -= 1;
-  hi += 1;
-  const rows = Math.max(1, hi - lo);
-  const rowPct = 100 / (rows + 1);
-
-  return (
-    <div className="absolute inset-x-0 bottom-0 top-3.5 overflow-hidden pointer-events-none">
-      {notes.map((n) => {
-        const relStart = n.step * stepSec - offset;
-        const relEnd = relStart + Math.max(1, n.length) * stepSec;
-        if (relEnd <= 0 || relStart >= clipDur) return null; // outside the visible window
-        const vStart = Math.max(0, relStart);
-        const vEnd = Math.min(clipDur, relEnd);
-        const x = vStart * zoom;
-        const w = Math.max(1.5, (vEnd - vStart) * zoom);
-        const topPct = (hi - n.note) * rowPct;
-        const hPct = Math.max(rowPct - 0.5, 2);
-        const vel = Math.max(1, Math.min(127, n.velocity));
-        return (
-          <div
-            key={n.id}
-            className="absolute rounded-[1px]"
-            style={{
-              left: x,
-              width: w,
-              top: `${topPct}%`,
-              height: `${hPct}%`,
-              backgroundColor: clip.color,
-              opacity: (selected ? 0.6 : 0.42) + (vel / 127) * 0.4,
-            }}
-          />
-        );
-      })}
-    </div>
-  );
-};
-
-/**
- * Floating popover portaled to document.body, mirroring ContextMenu's pattern:
- * the Shell scales the DAW with CSS `zoom` (`.dense-layout`), so a fixed panel
- * rendered INSIDE the zoomed tree drifts away from raw clientX/Y anchors. The
- * body portal escapes the zoom, so the coords land at the click. The panel is
- * laid out inside the window and above the transport footer (watchPopover)
- * when it opens, again whenever its own size changes (a rack gaining rows),
- * and again when the window resizes, so no edge runs off screen or over the
- * transport as the content grows. Its max-height is that room less the edge
- * gaps, and it scrolls inside itself past that. When no coords are given the
- * panel renders at `anchorClassName` (the legacy fixed position) instead.
- */
-const PopoverPortal: React.FC<{
-  x?: number;
-  y?: number;
-  anchorClassName?: string;
-  className: string;
-  /** The panel's design max-height as a CSS length (`70vh`). The window's
-   *  height less the edge gaps caps it either way. */
-  maxHeight?: string;
-  /** Optional external ref (outside-click dismissal needs the panel node). */
-  innerRef?: React.RefObject<HTMLDivElement | null>;
-  children: React.ReactNode;
-}> = ({ x, y, anchorClassName = '', className, maxHeight, innerRef, children }) => {
-  const localRef = useRef<HTMLDivElement | null>(null);
-  const ref = innerRef ?? localRef;
-  const hasCoords = x != null && y != null;
-  const [layout, setLayout] = useState<PopoverLayout | null>(null);
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (x == null || y == null || !el) {
-      setLayout(null);
-      return;
-    }
-    const keep = (next: PopoverLayout) => setLayout((prev) => (prev && sameLayout(prev, next) ? prev : next));
-    // Size changes are reported after layout; flushSync renders the new spot
-    // before that frame paints, so a grown panel never shows past the edge.
-    return watchPopover({ x, y }, browserPopoverEnv(el), (next, initial) => {
-      if (initial) keep(next);
-      else flushSync(() => keep(next));
-    });
-  }, [x, y, ref]);
-  // While measuring (first paint) the panel renders off-screen, exactly like
-  // ContextMenu, so the un-clamped position never flashes.
-  const shown = hasCoords ? layout ?? { x: -9999, y: -9999 } : null;
-  return createPortal(
-    <div
-      ref={ref}
-      className={`${className}${shown ? '' : ` ${anchorClassName}`}`}
-      style={{
-        maxHeight: popoverMaxHeight(hasCoords ? layout?.maxHeight ?? null : null, maxHeight),
-        overflowY: 'auto',
-        ...(shown ? { left: shown.x, top: shown.y } : {}),
-      }}
-    >
-      {children}
-    </div>,
-    document.body,
-  );
-};
+/** The track instrument select's value for an external-only track (EditorTrack externalOnly). */
+const EXTERNAL_ONLY_VALUE = 'external';
 
 /**
  * Compact per-track instrument selector (channel-rack style). "Default" leaves
  * the track on the global Piano Roll instrument; picking a GM program assigns it
  * to the track, which makes its MIDI clips play that voice live on the timeline.
+ *
+ * The drum key beside it makes the track a percussion track: its MIDI clips
+ * play and render on the General MIDI drum channel, where a note is a drum and
+ * the program picks the kit. The list holds the instruments and the kits, the
+ * track's own kind first: choosing a kit on a melodic track turns the drum flag
+ * on, and choosing an instrument on a drum track turns it off, one undo step
+ * with a LOG line (editorStore setTrackVoice).
+ *
+ * The status after it (a dot and one word) says how the track's MIDI sounds on
+ * the next play: Live, on EDIT's synths on the audio clock
+ * (lib/editMidiScheduler), or Bounce, its rendered audio; its title says why
+ * and how many channels a live track holds.
+ *
+ * The sound banks' presets follow, by bank (bankPresetOptions): a bank
+ * preset sets the track's program with the bank it is picked from, and a
+ * user bank's kit is a kit of the track's kind (its value starts `kit|`).
+ * The cable key beside the drum key opens the track's MIDI output (a port,
+ * its channel, clock) and its per-note expression channels (TrackMidiOut).
+ * "External only" plays the track through that port alone: EDIT schedules
+ * its notes to the port and no synth of theDAW's sounds them; its status
+ * reads Port.
  */
-const TrackInstrumentSelect: React.FC<{ track: EditorTrack }> = ({ track }) => {
-  const updateTrack = useEditorStore((s) => s.updateTrack);
+export const TrackInstrumentSelect: React.FC<{ track: EditorTrack; status?: liveMixer.LiveMidiTrackStatus }> = ({ track, status }) => {
+  const setTrackVoice = useEditorStore((s) => s.setTrackVoice);
   const globalProgram = useSoundfontStore((s) => s.activeProgram);
   const globalSoundfont = useSoundfontStore((s) => s.useSoundfont);
-  const value = track.instrumentProgram === undefined ? 'default' : String(track.instrumentProgram);
-  const defaultLabel = globalSoundfont ? `Default (${gmShortName(globalProgram)})` : 'Default (Basic)';
+  const drums = isPercussionTrack(track);
+  const { banks, warm } = useSoundBanks();
+  const trackRef: InstrumentRef | null = track.instrumentProgram === undefined
+    ? null
+    : { bankId: track.instrumentBankId ?? BUNDLED_BANK_ID, bank: track.instrumentBank ?? 0, program: track.instrumentProgram };
+  const refValue = trackRef && isBankPreset(trackRef) ? `${drums ? 'kit|' : ''}${instrumentRefValue(trackRef)}` : null;
+  const value = track.externalOnly ? EXTERNAL_ONLY_VALUE : refValue ?? voiceValue(track.instrumentProgram, drums);
+  const defaultLabel = drums
+    ? `Default (${drumKitName(0)} kit)`
+    : globalSoundfont ? `Default (${gmShortName(globalProgram)})` : 'Default (Basic)';
 
+  const updateTrack = useEditorStore((s) => s.updateTrack);
   const onChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
     const v = e.target.value;
-    if (v === 'default') {
-      updateTrack(track.id, { instrumentProgram: undefined });
+    if (v === EXTERNAL_ONLY_VALUE) {
+      // Its MIDI out port alone plays it: no program of theDAW's (TrackMidiOut picks the port).
+      updateTrack(track.id, { externalOnly: true, instrumentProgram: undefined, instrumentBank: undefined, instrumentBankId: undefined });
       return;
     }
-    updateTrack(track.id, { instrumentProgram: Number(v) });
-    void ensureSoundfontReady(); // warm worklet + soundfont while the user looks
+    const kit = v.startsWith('kit|');
+    const ref = parseInstrumentRefValue(kit ? v.slice(4) : v);
+    if (ref) {
+      setTrackVoice(track.id, ref.program, kit, { bankId: ref.bankId, bank: ref.bank });
+      void ensureSoundfontReady();
+      return;
+    }
+    const pick = parseVoiceValue(v, drums);
+    setTrackVoice(track.id, pick.program, pick.drums);
+    if (pick.program !== undefined) void ensureSoundfontReady(); // warm worklet + soundfont while the user looks
+  };
+  const kits = (
+    <optgroup key="kits" label="Drum kits">
+      {GM_DRUM_KITS.map((k) => <option key={k.program} value={voiceValue(k.program, true)}>{`${k.name} kit`}</option>)}
+      {/* A program the kit list lacks (set by the assistant) stays listed, so the select shows what the track holds. */}
+      {drums && track.instrumentProgram !== undefined && !GM_DRUM_KITS.some((k) => k.program === track.instrumentProgram) && (
+        <option value={voiceValue(track.instrumentProgram, true)}>{`${drumKitName(track.instrumentProgram)} kit`}</option>
+      )}
+    </optgroup>
+  );
+  const instruments = (
+    <optgroup key="instruments" label="Instruments">
+      {GM_NAMES.map((nm, i) => <option key={nm} value={voiceValue(i, false)}>{`${i + 1}. ${nm}`}</option>)}
+    </optgroup>
+  );
+  const bankPresets = [
+    <BankPresetOptions key="bank-instruments" drums={false} />,
+    <BankPresetOptions key="bank-kits" drums valuePrefix="kit|" skipBundledKits={GM_DRUM_KITS.map((k) => k.program)} />,
+  ];
+  // A bank preset whose bank is not listed (yet, or any more) stays listed, so the select shows what the track holds.
+  const unlisted = refValue && trackRef && !presetName(banks, trackRef, drums)
+    ? <option key="unlisted" value={refValue}>{`Bank ${trackRef.bank} · ${trackRef.program + 1}`}</option>
+    : null;
+
+  // A program means an instrument on a melodic track and a kit on a drum
+  // track, so switching clears the track's and its clips' programs and they
+  // start on their defaults (editorStore setTrackPercussion).
+  const setTrackPercussion = useEditorStore((s) => s.setTrackPercussion);
+  const toggleDrums = () => {
+    setTrackPercussion(track.id, !drums);
+    void ensureSoundfontReady();
   };
 
   return (
     <div className="flex items-center gap-1.5">
-      <Piano className="w-2.5 h-2.5 text-emerald-400/70 shrink-0" />
-      <label htmlFor={`editor-track-instrument-${track.id}`} className="sr-only">{`Track ${track.name} instrument`}</label>
+      <button
+        type="button"
+        onClick={toggleDrums}
+        aria-pressed={drums}
+        aria-label={`Track ${track.name} is a drum track`}
+        title={drums ? 'Drum track: notes play drums on the drum channel' : 'Make this a drum track'}
+        className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${drums ? 'bg-amber-500/30 text-amber-300 border-amber-500/60' : 'bg-black/40 text-zinc-500 border-white/10 hover:text-white'}`}
+      >
+        {drums ? <Drum aria-hidden="true" className="w-3 h-3" /> : <Piano aria-hidden="true" className="w-3 h-3" />}
+      </button>
+      {/* The track's MIDI output port, clock and per-note expression channels. */}
+      <TrackMidiOut track={track} />
+      <label htmlFor={`editor-track-instrument-${track.id}`} className="sr-only">{`Track ${track.name} ${drums ? 'drum kit' : 'instrument'}`}</label>
       <select
         id={`editor-track-instrument-${track.id}`}
         name={`editor-track-instrument-${track.id}`}
-        aria-label={`Track ${track.name} instrument`}
         value={value}
         onChange={onChange}
-        className="flex-1 min-w-0 form-select px-1 py-0.5 text-[9px]"
+        onFocus={warm}
+        className="flex-1 min-w-0 form-select px-1 py-0.5 text-xs font-bold"
         style={{ colorScheme: 'dark' }}
       >
-        <option value="default">{defaultLabel}</option>
-        {GM_NAMES.map((nm, i) => (
-          <option key={nm} value={i}>{`${i + 1}. ${nm}`}</option>
-        ))}
+        <option value={DEFAULT_VOICE_VALUE}>{defaultLabel}</option>
+        <option value={EXTERNAL_ONLY_VALUE}>{track.midiOut ? `External only (${track.midiOut.label})` : 'External only (MIDI out port)'}</option>
+        {drums ? [kits, instruments] : [instruments, kits]}
+        {bankPresets}
+        {unlisted}
       </select>
+      {status && (
+        <span
+          className={`flex items-center gap-1 shrink-0 font-sans text-xs font-bold ${status.external ? 'text-sky-300' : status.mode === 'live' ? 'text-emerald-300' : 'text-zinc-400'}`}
+          title={status.reason}
+        >
+          <span aria-hidden="true" className={`w-1.5 h-1.5 rounded-full ${status.external ? 'bg-sky-400' : status.mode === 'live' ? 'bg-emerald-400' : 'bg-zinc-500'}`} />
+          {status.external ? 'Port' : status.mode === 'live' ? 'Live' : 'Bounce'}
+          <span className="sr-only">{`: ${status.reason}`}</span>
+        </span>
+      )}
+      <TrackReverbSendInput track={track} />
     </div>
+  );
+};
+
+/**
+ * The track's synth reverb send (CC 91, EditorTrack synthReverbSend): what
+ * every MIDI channel of the track opens with live and in the MIDI export.
+ * Blank leaves the synth its own; the symphony template sets 0 so the hall
+ * send is the only reverb. Each change is an undo step of its own.
+ */
+export const TrackReverbSendInput: React.FC<{ track: EditorTrack }> = ({ track }) => {
+  const updateTrack = useEditorStore((s) => s.updateTrack);
+  const id = `editor-track-reverb-send-${track.id}`;
+  const value = track.synthReverbSend;
+  const onChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const raw = e.target.value.trim();
+    const n = Number(raw);
+    const next = raw === '' || !Number.isFinite(n) ? undefined : Math.max(0, Math.min(127, Math.round(n)));
+    if (next === value) return;
+    beginUndoStep();
+    updateTrack(track.id, { synthReverbSend: next });
+  };
+  return (
+    <>
+      <label htmlFor={id} className="font-sans text-xs font-bold text-zinc-400 shrink-0" title="Synth reverb send (CC 91). Blank: the synth's own. 0: off, for a hall send.">
+        Rev
+        <span className="sr-only">{` — track ${track.name} synth reverb send, CC 91, 0 to 127, blank for the synth's own`}</span>
+      </label>
+      <input
+        id={id}
+        name={id}
+        type="number"
+        inputMode="numeric"
+        min={0}
+        max={127}
+        step={1}
+        value={value ?? ''}
+        placeholder="—"
+        onChange={onChange}
+        className="w-11 shrink-0 bg-black/40 border border-(--panel-border) rounded px-1 py-0.5 font-sans text-xs font-bold text-white tabular-nums outline-none focus:border-purple-500"
+        style={{ colorScheme: 'dark' }}
+      />
+    </>
   );
 };
 
@@ -1484,44 +1673,89 @@ const TrackInstrumentSelect: React.FC<{ track: EditorTrack }> = ({ track }) => {
  * Per-clip instrument override. "Track default" leaves the clip on its track's
  * instrument (or the global one); picking a GM program assigns it to this clip
  * only, so its MIDI notes play that voice live regardless of the track default.
+ * On a drum track the list is the drum kits. The sound banks' presets follow,
+ * by bank: a bank preset sets the clip's program with its bank and bank
+ * select (AudioClip instrumentBankId, instrumentBank).
  */
-const ClipInstrumentSelect: React.FC<{ clip: AudioClip }> = ({ clip }) => {
+export const ClipInstrumentSelect: React.FC<{ clip: AudioClip }> = ({ clip }) => {
   const updateClip = useEditorStore((s) => s.updateClip);
   const track = useEditorStore((s) => s.tracks.find((t) => t.id === clip.trackId));
   const globalProgram = useSoundfontStore((s) => s.activeProgram);
   const globalSoundfont = useSoundfontStore((s) => s.useSoundfont);
-  const value = clip.instrumentProgram === undefined ? 'default' : String(clip.instrumentProgram);
-  const effective = track?.instrumentProgram ?? (globalSoundfont ? globalProgram : undefined);
-  const defaultLabel = effective === undefined ? 'Track default (Basic)' : `Track default (${gmShortName(effective)})`;
+  const drums = isPercussionTrack(track);
+  const { banks, warm } = useSoundBanks();
+  const clipRef: InstrumentRef | null = clip.instrumentProgram === undefined
+    ? null
+    : { bankId: clip.instrumentBankId ?? BUNDLED_BANK_ID, bank: clip.instrumentBank ?? 0, program: clip.instrumentProgram };
+  // A bank preset shows by its bank value; a bundled program in a Bank the bundled bank does not list shows as the program, its Bank beside it.
+  const refValue = clipRef && (clipRef.bankId !== BUNDLED_BANK_ID || (clipRef.bank > 0 && presetName(banks, clipRef, drums)))
+    ? instrumentRefValue(clipRef)
+    : null;
+  const value = refValue ?? (clip.instrumentProgram === undefined ? 'default' : String(clip.instrumentProgram));
+  const effective = clipVoice({}, track, { useSoundfont: globalSoundfont, activeProgram: globalProgram }).program;
+  const defaultLabel = effective === undefined
+    ? 'Track default (Basic)'
+    : `Track default (${drums ? `${drumKitName(effective)} kit` : gmShortName(effective)})`;
 
+  // A bank belongs to the program it was chosen with (a roll part's Bank, lib/clipProgram clipBank), so a new pick drops it.
+  // The badge is the clip's own program's bank select; a clip on its track's program shows none.
+  const bank = clip.instrumentProgram !== undefined ? clipBank(clip, track) : 0;
   const onChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
     const v = e.target.value;
     if (v === 'default') {
-      updateClip(clip.id, { instrumentProgram: undefined });
+      updateClip(clip.id, { instrumentProgram: undefined, instrumentBank: undefined, instrumentBankId: undefined });
       return;
     }
-    updateClip(clip.id, { instrumentProgram: Number(v) });
+    const ref = parseInstrumentRefValue(v);
+    if (ref) {
+      updateClip(clip.id, {
+        instrumentProgram: ref.program,
+        instrumentBank: ref.bank > 0 ? ref.bank : undefined,
+        instrumentBankId: ref.bankId === BUNDLED_BANK_ID ? undefined : ref.bankId,
+      });
+      void ensureSoundfontReady();
+      return;
+    }
+    updateClip(clip.id, { instrumentProgram: Number(v), instrumentBank: undefined, instrumentBankId: undefined });
     void ensureSoundfontReady(); // warm worklet + soundfont while the user looks
   };
 
   return (
     <div className="flex items-center gap-1.5">
-      <Piano className="w-3 h-3 text-emerald-400/70 shrink-0" />
-      <label htmlFor={`editor-clip-instrument-${clip.id}`} className="sr-only">{`Clip ${clip.label} instrument`}</label>
+      {drums ? <Drum aria-hidden="true" className="w-3 h-3 text-amber-300/80 shrink-0" /> : <Piano aria-hidden="true" className="w-3 h-3 text-emerald-400/70 shrink-0" />}
+      <label htmlFor={`editor-clip-instrument-${clip.id}`} className="sr-only">{`Clip ${clip.label} ${drums ? 'drum kit' : 'instrument'}`}</label>
       <select
         id={`editor-clip-instrument-${clip.id}`}
         name={`editor-clip-instrument-${clip.id}`}
-        aria-label={`Clip ${clip.label} instrument`}
         value={value}
         onChange={onChange}
-        className="flex-1 min-w-0 form-select px-1.5 py-1 text-[10px]"
+        onFocus={warm}
+        className="flex-1 min-w-0 form-select px-1.5 py-1 text-xs font-bold"
         style={{ colorScheme: 'dark' }}
       >
         <option value="default">{defaultLabel}</option>
-        {GM_NAMES.map((nm, i) => (
-          <option key={nm} value={i}>{`${i + 1}. ${nm}`}</option>
-        ))}
+        {drums
+          ? GM_DRUM_KITS.map((k) => <option key={k.program} value={k.program}>{`${k.name} kit`}</option>)
+          : GM_NAMES.map((nm, i) => <option key={nm} value={i}>{`${i + 1}. ${nm}`}</option>)}
+        {/* A program set before the track became a drum track stays listed, so the select shows what the clip holds. */}
+        {drums && clip.instrumentProgram !== undefined && !GM_DRUM_KITS.some((k) => k.program === clip.instrumentProgram) && (
+          <option value={clip.instrumentProgram}>{`${drumKitName(clip.instrumentProgram)} kit`}</option>
+        )}
+        <BankPresetOptions drums={drums} skipBundledKits={GM_DRUM_KITS.map((k) => k.program)} />
+        {/* A bank preset whose bank is not listed (yet, or any more) stays listed, so the select shows what the clip holds. */}
+        {refValue && clipRef && !presetName(banks, clipRef, drums) && (
+          <option value={refValue}>{`Bank ${clipRef.bank} · ${clipRef.program + 1}`}</option>
+        )}
       </select>
+      {bank > 0 && (
+        <span
+          data-clip-bank={bank}
+          title="Bank select sent before the program: the bank the piano roll part chose. Picking another sound here drops it."
+          className="shrink-0 text-xs font-bold text-zinc-300 tabular-nums"
+        >
+          {`Bank ${bank}`}
+        </span>
+      )}
     </div>
   );
 };
@@ -1539,6 +1773,10 @@ interface PointerOp {
   initialTrackIndex: number;
   initialClips?: Array<{ id: string; startSec: number; trackIndex: number }>;
   dragItems?: AudioDragItem[];
+  /** `ctrl-drag-pending` / its copy-move: MIDI parts in the drag with no current
+   *  render. Nothing renders at the press; a drag that leaves the timeline
+   *  renders them (state/clipDragOut) and hands them over when they land. */
+  dragRenderIds?: string[];
   /** Undo depth when the press went down. The whole drag is ONE undo step, so a deeper stack
    *  means the drag has written something — which is exactly what Escape has to take back. */
   undoDepthAtStart?: number;
@@ -1557,22 +1795,22 @@ const TimePitchControls: React.FC<{ busy: boolean; onApply: (tempo: number, semi
   return (
     <div className="flex flex-col gap-2">
       <div className="flex items-center gap-2">
-        <span className="text-[9px] font-mono text-zinc-500 w-14 shrink-0">Tempo</span>
+        <span className="text-xs font-bold tabular-nums text-zinc-500 w-14 shrink-0">Tempo</span>
         <SlideTrack value={tempo} min={0.25} max={4} step={0.01} defaultValue={1} ariaLabel="Tempo (time-stretch)" className="flex-1" onChange={setTempo} />
-        <span className="text-[9px] font-mono text-zinc-400 w-12 shrink-0 text-right tabular-nums">{tempo.toFixed(2)}x</span>
+        <span className="text-xs font-bold text-zinc-400 w-12 shrink-0 text-right tabular-nums">{tempo.toFixed(2)}x</span>
       </div>
       <div className="flex items-center gap-2">
-        <span className="text-[9px] font-mono text-zinc-500 w-14 shrink-0">Pitch</span>
+        <span className="text-xs font-bold tabular-nums text-zinc-500 w-14 shrink-0">Pitch</span>
         <SlideTrack value={semitones} min={-12} max={12} step={1} defaultValue={0} ariaLabel="Pitch (semitones)" className="flex-1" onChange={(v) => setSemitones(Math.round(v))} />
-        <span className="text-[9px] font-mono text-zinc-400 w-12 shrink-0 text-right tabular-nums">{semitones >= 0 ? '+' : ''}{semitones} st</span>
+        <span className="text-xs font-bold text-zinc-400 w-12 shrink-0 text-right tabular-nums">{semitones >= 0 ? '+' : ''}{semitones} st</span>
       </div>
-      <p className="text-[8px] font-mono text-zinc-600 leading-relaxed">
+      <p className="text-xs font-bold tabular-nums text-zinc-600 leading-relaxed">
         Tempo keeps pitch; pitch keeps length. Rendered on the backend and baked into the clip.
       </p>
       <button
         onClick={() => onApply(tempo, Math.round(semitones))}
         disabled={busy || (tempo === 1 && semitones === 0)}
-        className="w-full py-1.5 rounded bg-purple-600/30 border border-purple-500/40 text-purple-200 text-[9px] font-black uppercase tracking-widest hover:bg-purple-600/50 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+        className="w-full py-1.5 rounded bg-purple-600/30 border border-purple-500/40 text-purple-200 text-xs font-black uppercase tracking-widest hover:bg-purple-600/50 disabled:opacity-40 disabled:pointer-events-none transition-colors"
       >
         {busy ? 'Rendering…' : 'Apply'}
       </button>
@@ -1640,6 +1878,18 @@ const EDIT_SHORTCUTS: Array<{ group: string; keys: Array<[string, string]> }> = 
     ],
   },
   {
+    group: 'Volume line',
+    keys: [
+      ['Drag the line', 'Track volume, or the stretch between two keyframes'],
+      ['Right-click the line', 'Add a keyframe'],
+      ['Drag a keyframe', 'Move it (Shift: fine, Alt: off the grid)'],
+      ['↑ / ↓', 'Selected keyframe 0.1 dB (Shift: 1 dB)'],
+      ['← / →', 'Selected keyframe one grid step in time'],
+      ['Enter', 'Type the selected keyframe volume'],
+      ['Del', 'Delete the selected keyframe'],
+    ],
+  },
+  {
     group: 'View',
     keys: [
       ['+ / -', 'Zoom in / out'],
@@ -1663,7 +1913,7 @@ const ClipGainControls: React.FC<{ gain: number; onChange: (gain: number) => voi
   return (
     <div className="flex flex-col gap-2">
       <div className="flex items-center gap-2">
-        <span className="text-[9px] font-mono text-zinc-500 w-14 shrink-0">Gain</span>
+        <span className="text-xs font-bold tabular-nums text-zinc-500 w-14 shrink-0">Gain</span>
         <SlideTrack
           value={Math.max(-24, Math.min(12, db))}
           min={-24}
@@ -1674,18 +1924,18 @@ const ClipGainControls: React.FC<{ gain: number; onChange: (gain: number) => voi
           className="flex-1"
           onChange={(v) => onChange(10 ** (v / 20))}
         />
-        <span className="text-[9px] font-mono text-zinc-400 w-12 shrink-0 text-right tabular-nums">
+        <span className="text-xs font-bold text-zinc-400 w-12 shrink-0 text-right tabular-nums">
           {db > -0.05 && db < 0.05 ? '0.0' : `${db > 0 ? '+' : ''}${db.toFixed(1)}`} dB
         </span>
       </div>
-      <p className="text-[8px] font-mono text-zinc-600 leading-relaxed">
+      <p className="text-xs font-bold tabular-nums text-zinc-600 leading-relaxed">
         Sits before the track fader and its insert FX, so gain-staging changes what the
         track&apos;s compressor hears. Non-destructive — the clip&apos;s audio is untouched.
       </p>
       <button
         onClick={() => onChange(1)}
         disabled={db > -0.05 && db < 0.05}
-        className="w-full py-1.5 rounded bg-white/5 border border-white/10 text-zinc-300 text-[9px] font-black uppercase tracking-widest hover:bg-white/10 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+        className="w-full py-1.5 rounded bg-white/5 border border-white/10 text-zinc-300 text-xs font-black uppercase tracking-widest hover:bg-white/10 disabled:opacity-40 disabled:pointer-events-none transition-colors"
       >
         Reset to unity
       </button>
@@ -1704,37 +1954,39 @@ const MarkerFlag: React.FC<{
   const commit = () => { onRename(draft.trim() || marker.label); setEditing(false); };
   return (
     <div data-ruler-control="1" className="absolute top-0 bottom-0 z-30" style={{ left: marker.t * zoom }} onMouseDown={(e) => e.stopPropagation()}>
-      <div className="absolute top-3.5 bottom-0 w-px bg-cyan-400/50 pointer-events-none" />
+      <div className="absolute top-4 bottom-0 w-px bg-cyan-400/50 pointer-events-none" />
       {editing ? (
-        <input
-          autoFocus
-          id={`marker-rename-${marker.t}`}
-          name="marker-rename"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onBlur={commit}
-          onKeyDown={(e) => { if (e.key === 'Enter') commit(); if (e.key === 'Escape') setEditing(false); }}
-          aria-label="Marker name"
-          className="absolute top-0 left-0 w-20 bg-zinc-900 border border-cyan-500/50 rounded px-1 text-[8px] font-mono text-cyan-100 outline-none"
-        />
+        <>
+          <label htmlFor={`marker-rename-${marker.id}`} className="sr-only">Marker name</label>
+          <input
+            autoFocus
+            id={`marker-rename-${marker.id}`}
+            name="marker-rename"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onBlur={commit}
+            onKeyDown={(e) => { if (e.key === 'Enter') commit(); if (e.key === 'Escape') setEditing(false); }}
+            className="absolute top-0 left-0 w-28 h-4 bg-zinc-900 border border-cyan-500/50 rounded px-1 text-xs font-bold leading-none text-cyan-100 outline-none"
+          />
+        </>
       ) : (
         <button
           onClick={(e) => { if (e.altKey) onDelete(); else onSeek(); }}
           onDoubleClick={() => { setDraft(marker.label); setEditing(true); }}
           onContextMenu={(e) => { e.preventDefault(); onDelete(); }}
           title={`${marker.label} — click to seek, double-click to rename, Alt or right-click to delete`}
-          className="absolute top-0 left-0 flex items-center gap-0.5 px-1 h-3.5 bg-cyan-500/20 border border-cyan-400/40 rounded-br text-[8px] font-mono text-cyan-200 hover:bg-cyan-500/35 whitespace-nowrap max-w-24"
+          className="absolute top-0 left-0 flex items-center gap-0.5 px-1 h-4 bg-cyan-500/20 border border-cyan-400/40 rounded-br text-xs font-bold leading-none text-cyan-200 hover:bg-cyan-500/35 whitespace-nowrap max-w-32"
         >
-          <Flag className="w-2 h-2 shrink-0" /> <span className="truncate">{marker.label}</span>
+          <Flag className="w-3 h-3 shrink-0" /> <span className="truncate">{marker.label}</span>
         </button>
       )}
     </div>
   );
 };
 
-/** The two scopes a rack param can live in (the shape `EffectWindowsHost` and
- *  `FxRack` hand back). `FxScope`'s third kind, masterVst, has no live params. */
-type FxParamScope = { kind: 'master' } | { kind: 'track'; trackId: string };
+/** Where a rack or plugin param lives: every scope `EffectWindowsHost` and
+ *  `FxRack` hand back, the master VST chain and the bus racks included. */
+type FxParamScope = FxScope;
 
 /* Which SURFACE a lane's gesture boundary comes from.
  *
@@ -1743,7 +1995,7 @@ type FxParamScope = { kind: 'master' } | { kind: 'track'; trackId: string };
  * y, a preset writes the lot — and it reports one boundary for all of them, so
  * every param of an entry shares the entry's group. */
 const gestureGroup = (t: AutomationTarget): string =>
-  t.kind === 'trackFx' || t.kind === 'masterFx'
+  isFxAutomationKind(t.kind)
     ? `${t.kind}|${t.trackId ?? ''}|${t.entryId ?? ''}`
     : automationTargetKey(t);
 
@@ -1779,7 +2031,7 @@ const NativeFader: React.FC<{
     />
     {automated && (
       <span
-        className="text-[7px] font-mono font-black text-emerald-400 shrink-0"
+        className="text-xs tabular-nums font-black text-emerald-400 shrink-0"
         title="An automation lane drives this parameter — the fader shows the lane's value at the playhead. Disable the lane to take the control back."
       >A</span>
     )}
@@ -1904,23 +2156,36 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   const stretchClipToFit = useEditorStore((s) => s.stretchClipToFit);
   const resetClipStretch = useEditorStore((s) => s.resetClipStretch);
   const cachePeaks = useEditorStore((s) => s.cachePeaks);
-  const applyClipRender = useEditorStore((s) => s.applyClipRender);
+
   const addClipToTrack = useEditorStore((s) => s.addClipToTrack);
   const snapSec = useEditorStore((s) => s.snapSec);
   const getTotalDurationSec = useEditorStore((s) => s.getTotalDurationSec);
   const inpaintSelection = useEditorStore((s) => s.inpaintSelection);
   // BPM/key per clip: audio clips resolve through the DJ analysis cache via
   // their originating library entry (same source the DJ decks read); MIDI
-  // clips report their own render BPM. Read-only — nothing is queued here.
+  // clips report their own render BPM. Nothing is queued or run here: an entry
+  // a clip names and the cache has never heard of (a reopened project, a stem's
+  // song) is read once with a GET, so its tempo and beats are there for SYNC.
   const djAnalysisById = useDjAnalysisStore((s) => s.byId);
+  const clipSongEntries = useEditorStore(useShallow((s) => {
+    const ids = new Set<string>();
+    for (const c of s.clips) {
+      if (c.songTime?.entryId) ids.add(c.songTime.entryId);
+      else if (c.libraryEntryId) ids.add(c.libraryEntryId);
+    }
+    return [...ids].sort();
+  }));
+  useEffect(() => {
+    const dj = useDjAnalysisStore.getState();
+    for (const id of clipSongEntries) if (!dj.byId[id]) void dj.fetch(id);
+  }, [clipSongEntries]);
   const setInpaintSelection = useEditorStore((s) => s.setInpaintSelection);
   const clearInpaintSelection = useEditorStore((s) => s.clearInpaintSelection);
   const masterFxChain = useEditorStore((s) => s.masterFxChain);
   // Master VST3 chain (rendered/frozen, hosted via pedalboard) + scan list.
   const masterVstChain = useEditorStore((s) => s.masterVstChain);
   const addMasterVst = useEditorStore((s) => s.addMasterVst);
-  const setMasterVstRawState = useEditorStore((s) => s.setMasterVstRawState);
-  const setTrackVstRawState = useEditorStore((s) => s.setTrackVstRawState);
+  const setTrackInstrumentRawState = useEditorStore((s) => s.setTrackInstrumentRawState);
   const addTrackVst = useEditorStore((s) => s.addTrackVst);
   const removeMasterVst = useEditorStore((s) => s.removeMasterVst);
   const reorderMasterVst = useEditorStore((s) => s.reorderMasterVst);
@@ -1928,6 +2193,9 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   const previewMode = useEditorStore((s) => s.previewMode);
   const setPreviewMode = useEditorStore((s) => s.setPreviewMode);
   const frozenMaster = useEditorStore((s) => s.frozenMaster);
+  // The buses and the routing reach the rendered master too, so they sign it.
+  const buses = useEditorStore((s) => s.buses);
+  const routing = useEditorStore((s) => s.routing);
   const vstPlugins = useVstStore((s) => s.plugins);
   const vstScanning = useVstStore((s) => s.scanning);
   const scanVst = useVstStore((s) => s.scan);
@@ -1946,6 +2214,9 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   // AUTOMATION_LANE_REPAINT_MS while holds exist and immediately otherwise, so an
   // ordinary edit still lands on the very next paint. See editorStore.ts.
   const automationLanes = useSyncExternalStore(automationLaneFeed.subscribe, automationLaneFeed.getSnapshot);
+  // Every hosted plugin's own parameter list, as its live host sent it: a lane on
+  // a plugin parameter is named from it.
+  const vstParamLists = useVstParamStore((s) => s.lists);
   const addAutomationPoint = useEditorStore((s) => s.addAutomationPoint);
   const updateAutomationPoint = useEditorStore((s) => s.updateAutomationPoint);
   const removeAutomationPoint = useEditorStore((s) => s.removeAutomationPoint);
@@ -1954,6 +2225,44 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   const removeAutomationLane = useEditorStore((s) => s.removeAutomationLane);
   const addAutomationLane = useEditorStore((s) => s.addAutomationLane);
   const projectBpm = useEditorStore((s) => s.bpm);
+  // The arrangement's tempo and meter maps: the grid, the ruler's bar numbers
+  // and its meter and tempo flags draw from them, and snap reads them too.
+  const arrangementTempoMap = useEditorStore((s) => s.tempoMap);
+  const arrangementMeterMap = useEditorStore((s) => s.meterMap);
+  const timeMapOffer = useEditorStore((s) => s.timeMapOffer);
+  // "Use song tempo" asked from a clip's menu or a library entry's (SongTempoDialog).
+  const songTempoRequest = useEditorStore((s) => s.songTempoRequest);
+  /** The Meter and tempo panel: where it opens and the row a ruler flag asked for. */
+  const [timeMapPanel, setTimeMapPanel] = useState<{ x: number; y: number; focus: TimeMapFocus } | null>(null);
+  const timeMapOpenerRef = useRef<HTMLElement | null>(null);
+  const timeMapPanelId = `edit-time-map-${useId().replace(/:/g, '')}`;
+  const openTimeMapPanel = useCallback((el: HTMLElement, focus: TimeMapFocus) => {
+    timeMapOpenerRef.current = el;
+    const r = el.getBoundingClientRect();
+    setTimeMapPanel({ x: r.left, y: r.bottom + 4, focus });
+  }, []);
+  const closeTimeMapPanel = useCallback(() => {
+    setTimeMapPanel(null);
+    timeMapOpenerRef.current?.focus({ preventScroll: true });
+  }, []);
+  // A press outside the panel closes it, as the gain and name panels do; a
+  // press on the button or flag that opened it is theirs to toggle.
+  const timeMapPanelRef = useRef<HTMLDivElement>(null);
+  const timeMapOpen = timeMapPanel !== null;
+  useEffect(() => {
+    if (!timeMapOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (timeMapPanelRef.current?.contains(t) || timeMapOpenerRef.current?.contains(t)) return;
+      setTimeMapPanel(null);
+    };
+    let attached = false;
+    const timer = window.setTimeout(() => { attached = true; window.addEventListener('mousedown', onDown); }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      if (attached) window.removeEventListener('mousedown', onDown);
+    };
+  }, [timeMapOpen]);
   const loopEnabled = useEditorStore((s) => s.loopEnabled);
   const loopStart = useEditorStore((s) => s.loopStart);
   const loopEnd = useEditorStore((s) => s.loopEnd);
@@ -2055,11 +2364,13 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
 
   /** The lane a native fader records onto. */
   const faderTarget = (kind: 'trackVolume' | 'trackPan', trackId: string): AutomationTarget => ({ kind, trackId });
-  /** The lane one rack param records onto. */
-  const fxTarget = (scope: FxParamScope, entryId: string, paramKey: string): AutomationTarget =>
-    scope.kind === 'master'
-      ? { kind: 'masterFx', entryId, paramKey }
-      : { kind: 'trackFx', trackId: scope.trackId, entryId, paramKey };
+  /** The lane one rack or plugin param records onto. A bus insert's lane names
+   *  the bus in `trackId` (the routing node id); both master chains are masterFx. */
+  const fxTarget = (scope: FxParamScope, entryId: string, paramKey: string): AutomationTarget => {
+    if (scope.kind === 'track') return { kind: 'trackFx', trackId: scope.trackId, entryId, paramKey };
+    if (scope.kind === 'bus') return { kind: 'busFx', trackId: scope.busId, entryId, paramKey };
+    return { kind: 'masterFx', entryId, paramKey };
+  };
   /** The surface a rack panel's gesture belongs to — built from a target so it
    *  cannot drift from `gestureGroup`. */
   const fxGroup = (scope: FxParamScope, entryId: string): string => gestureGroup(fxTarget(scope, entryId, ''));
@@ -2086,11 +2397,11 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
     entryId: string,
     p: Record<string, number>,
   ) => {
-    const prev =
-      scope.kind === 'master'
-        ? masterFxChain.find((e) => e.id === entryId)?.params
-        : tracks.find((t) => t.id === scope.trackId)?.fxChain?.find((e) => e.id === entryId)?.params;
+    const st = useEditorStore.getState();
+    const prev = chainInState(st, scope).find((e) => e.id === entryId)?.params;
     if (scope.kind === 'master') updateMasterEffectParams(entryId, p);
+    else if (scope.kind === 'masterVst') st.setMasterVstParams(entryId, p);
+    else if (scope.kind === 'bus') st.updateBusEffectParams(scope.busId, entryId, p);
     else updateTrackEffectParams(scope.trackId, entryId, p);
     if (!automationArmed || !liveMixer.isPlaying() || !prev) return;
     for (const key of Object.keys(p)) {
@@ -2137,18 +2448,16 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   // controls visually follow automation during playback (display only; edits still
   // write the stored params).
   const fxDisplayParams = useCallback(
-    (scope: { kind: 'master' } | { kind: 'track'; trackId: string }, entryId: string): Record<string, number> | undefined => {
+    (scope: FxParamScope, entryId: string): Record<string, number> | undefined => {
       if (!isEditorPlaying || automationArmed) return undefined; // read follows the lane; an armed mode shows your hands
       const out: Record<string, number> = {};
+      // The lanes of THIS entry at THIS place: the kind and owner its scope records onto.
+      const want = fxTarget(scope, entryId, '');
       for (const lane of automationLanes) {
         if (!lane.enabled || lane.points.length === 0) continue;
         const tgt = lane.target;
-        if (!tgt.paramKey || tgt.entryId !== entryId) continue;
-        if (scope.kind === 'master') {
-          if (tgt.kind !== 'masterFx') continue;
-        } else if (tgt.kind !== 'trackFx' || tgt.trackId !== scope.trackId) {
-          continue;
-        }
+        if (!tgt.paramKey || tgt.entryId !== entryId || tgt.kind !== want.kind) continue;
+        if (want.kind !== 'masterFx' && tgt.trackId !== want.trackId) continue;
         const v = sampleLane(lane, followPlayhead);
         if (v != null) out[tgt.paramKey] = v;
       }
@@ -2186,11 +2495,15 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
     const k = lane.target.kind;
     if (k === 'trackVolume') return { color: '#34d399', toNorm: (v) => c01(v), fromNorm: (n) => c01(n) };
     if (k === 'trackPan') return { color: '#60a5fa', toNorm: (v) => (Math.max(-1, Math.min(1, v)) + 1) / 2, fromNorm: (n) => c01(n) * 2 - 1 };
-    const entry =
-      k === 'trackFx'
-        ? tracks.find((t) => t.id === lane.target.trackId)?.fxChain?.find((e) => e.id === lane.target.entryId)
-        : masterFxChain.find((e) => e.id === lane.target.entryId);
+    // A MIDI controller: 0-127, a whole value, as the synth takes it.
+    if (k === 'trackMidiCc') return { color: '#e879f9', toNorm: (v) => c01(v / 127), fromNorm: (n) => Math.round(c01(n) * 127) };
+    const entry = automationEntryFor({ tracks, buses, masterFxChain, masterVstChain }, lane.target);
     if (!entry) return null;
+    // A hosted plugin's parameter: the plugin's own normalized 0..1, drawn in the
+    // teal every VST row wears.
+    if (entry.vst && vstParamIndexOfKey(lane.target.paramKey) !== null) {
+      return { color: '#2dd4bf', toNorm: (v) => c01(v), fromNorm: (n) => c01(n) };
+    }
     const desc = getRackEffect(entry.effect)?.params.find((p) => p.key === lane.target.paramKey);
     if (!desc) return null;
     const span = Math.max(1e-6, desc.max - desc.min);
@@ -2203,19 +2516,32 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
     const trackName = tracks.find((t) => t.id === lane.target.trackId)?.name ?? 'Track';
     if (k === 'trackVolume') return `${trackName} · Volume`;
     if (k === 'trackPan') return `${trackName} · Pan`;
-    const chain = k === 'trackFx' ? tracks.find((t) => t.id === lane.target.trackId)?.fxChain ?? [] : masterFxChain;
-    const entry = chain.find((e) => e.id === lane.target.entryId);
-    const effLabel = entry ? getRackEffect(entry.effect)?.label ?? entry.effect : '?';
-    const paramLabel = entry ? getRackEffect(entry.effect)?.params.find((p) => p.key === lane.target.paramKey)?.label ?? lane.target.paramKey : lane.target.paramKey;
-    return `${k === 'masterFx' ? 'Master' : trackName} · ${effLabel} ${paramLabel ?? ''}`.trim();
+    if (k === 'trackMidiCc') {
+      const cc = midiCcOfTarget(lane.target);
+      return `${trackName} · MIDI CC ${lane.target.paramKey ?? ''}${cc !== null ? ` ${partController(cc)?.name ?? ''}` : ''}`.trim();
+    }
+    const entry = automationEntryFor({ tracks, buses, masterFxChain, masterVstChain }, lane.target);
+    const owner = k === 'masterFx' ? 'Master' : k === 'busFx' ? buses.find((b) => b.id === lane.target.trackId)?.name ?? 'Bus' : trackName;
+    const effLabel = entry ? effectEntryLabel(entry) : '?';
+    const vstIndex = vstParamIndexOfKey(lane.target.paramKey);
+    const paramLabel = entry?.vst && vstIndex !== null
+      // The plugin's own name for it once its host has listed it; its place in the list until then.
+      ? vstParamLists[entry.id]?.find((p) => p.index === vstIndex)?.name ?? `Parameter ${vstIndex + 1}`
+      : entry ? getRackEffect(entry.effect)?.params.find((p) => p.key === lane.target.paramKey)?.label ?? lane.target.paramKey : lane.target.paramKey;
+    return `${owner} · ${effLabel} ${paramLabel ?? ''}`.trim();
   };
 
   // The "Add lane" picker's options — see automationLaneOptions.ts for why this
   // is a pure module rather than inline: the picker's coverage of every
   // AUTOMATION_KINDS shape is unit-tested there, DOM-free.
+  // The tracks that play MIDI, which offer a lane per controller (trackMidiCc).
+  const midiTrackIds = useMemo(
+    () => new Set(clips.filter((c) => c.sourceKind === 'piano-roll').map((c) => c.trackId)),
+    [clips],
+  );
   const addLaneOptions = useMemo(
-    () => buildAddAutomationLaneOptions(tracks, masterFxChain, automationLanes),
-    [tracks, masterFxChain, automationLanes],
+    () => buildAddAutomationLaneOptions(tracks, masterFxChain, automationLanes, midiTrackIds, buses),
+    [tracks, masterFxChain, automationLanes, midiTrackIds, buses],
   );
 
   // The picker's own selection — reset whenever the option it names disappears
@@ -2228,6 +2554,9 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
 
   const MASTER_STRIP_H = 80;
   const masterLanes = automationLanes.filter((l) => l.target.kind === 'masterFx');
+  /** The buses with a lane, in the mixer's order: each gets a strip of its own
+   *  under the master's while automation is being edited (a bus has no lane row). */
+  const busLaneStrips = buses.filter((b) => automationLanes.some((l) => l.target.kind === 'busFx' && l.target.trackId === b.id));
 
   const containerRef = useRef<HTMLDivElement>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
@@ -2271,7 +2600,9 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   // T25c: the export dialog opens beside MIXDOWN rather than replacing it —
   // MIXDOWN stays the one-click "everything, as WAV" path, this is where
   // format/bit-depth/range/destination/stems/selection live.
-  const [exportDialogOpen, setExportDialogOpen] = useState(false);
+  // Open on the mix from the toolbar, or on the selected clips from a clip's
+  // menu; null while closed.
+  const [exportDialogOpen, setExportDialogOpen] = useState<'mix' | 'clips' | null>(null);
   // ONE master FX panel — built-in rack effects, VST3s and .gan surfaces are
   // the same concept (chain entries) and share a single list + add menu.
   const [showMasterFx, setShowMasterFx] = useState(false);
@@ -2299,11 +2630,13 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   };
   /** Timeline preferences popover, anchored under its toolbar key. */
   const [prefsAnchor, setPrefsAnchor] = useState<{ x: number; y: number } | null>(null);
-  /** Whether the popover was open when the key's press began (null = no press). */
-  const prefsOpenAtPressRef = useRef<boolean | null>(null);
   const closePrefs = useCallback(() => setPrefsAnchor(null), []);
   // The TOOLS dropdown (Magenta / Metamorph) — anchored under its button.
   const [toolsMenu, setToolsMenu] = useState<{ x: number; y: number } | null>(null);
+  // The VIEW dropdown (zoom-to-selection/clips, lane height, keyboard
+  // shortcuts, timeline preferences) — anchored under its button, so the
+  // toolbar stays a single row of icons from play to MIXDOWN.
+  const [viewMenu, setViewMenu] = useState<{ x: number; y: number } | null>(null);
   // Per-track FX rack popover. x/y anchor it at the opening click (clip FX
   // button, track-header F, context menu); both undefined falls back to the
   // legacy right-4 top-28 position.
@@ -2313,6 +2646,19 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   const openFxRack = useTrackFxRackStore((s) => s.open);
   const toggleFxRack = useTrackFxRackStore((s) => s.toggle);
   const closeFxRack = useTrackFxRackStore((s) => s.close);
+  // A press outside the FX popups closes them: the track rack, the master FX
+  // panel and every effect window (lib/fxPopupDismiss.ts has the rule). Capture
+  // phase, so a surface that stops its own pointerdown still counts.
+  useEffect(() => {
+    const onDown = (e: PointerEvent) => {
+      if (!pressClosesFxPopups(e.target)) return;
+      useTrackFxRackStore.getState().close();
+      setShowMasterFx(false);
+      useEffectWindowStore.getState().closeAll();
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    return () => window.removeEventListener('pointerdown', onDown, true);
+  }, []);
   // Leaving EDIT closes the rack.
   useEffect(() => () => useTrackFxRackStore.getState().close(), []);
   /** The rack's anchor for a click at (x, y), for a caller with no element of
@@ -2336,17 +2682,9 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   // on the right chain (a track's fxChain or the master VST chain).
   const openVstEditor = (entry: ChainEntry, sink: (entryId: string, rawState: string) => void) =>
     useVstEditorStore.getState().open(entry, sink);
-  // Scope-aware VST GUI opener for the unified effect windows: resolves the
-  // raw_state sink from where the entry lives.
-  const openVstFor = useCallback((scope: FxScope, entry: ChainEntry) => {
-    if (scope.kind === 'track') {
-      const trackId = scope.trackId;
-      openVstEditor(entry, (entryId, raw) => setTrackVstRawState(trackId, entryId, raw));
-    } else {
-      openVstEditor(entry, setMasterVstRawState);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [setMasterVstRawState, setTrackVstRawState]);
+  // Scope-aware VST GUI opener for the unified effect windows: the raw_state
+  // sink follows where the entry lives (a track, a bus or the master).
+  const openVstFor = useCallback((scope: FxScope, entry: ChainEntry) => openVstEditorForScope(scope, entry), []);
   // The single row-click entry point: open (or focus) the entry's control
   // window; VST entries also (re)open their native GUI, 'ares' takes the
   // one app-wide surface. One window per effect — reopening focuses.
@@ -2446,12 +2784,17 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
 
   const explodeClipToStems = useCallback(async (clipId: string, opts: StemsRunOptions) => {
     const st = useEditorStore.getState();
-    const src = st.clips.find((c) => c.id === clipId);
-    if (!src) return;
+    if (!st.clips.some((c) => c.id === clipId)) return;
     setStemsJob({ clipId, entryId: null, phase: 'preparing', pct: 0 });
     try {
+      // A MIDI clip with no render is rendered first (state/midiRenderQueue).
+      const src = await clipWithAudio(clipId);
       // 1. A library entry to key the stems backend on.
       let entryId = src.libraryEntryId ?? null;
+      // Stems of an entry imported from the clip's own audio are that audio's
+      // time, so they keep the clip's song tie; stems of a library entry are
+      // tied to that entry (lib/songTimeLink stemsSongTime).
+      const importedFromClipAudio = !entryId;
       if (!entryId) {
         const entry = await useLibraryStore.getState().importEntry({
           blob: src.audioBlob,
@@ -2497,6 +2840,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
       //    Read the source AFTER the downloads — it may have been moved or
       //    trimmed while they ran, and the stems line up with where it is now.
       const srcNow = useEditorStore.getState().clips.find((c) => c.id === clipId) ?? src;
+      const songTime = stemsSongTime(srcNow, entryId, importedFromClipAudio);
       beginUndoStep();
       const store = useEditorStore.getState();
       for (const { ref, blob, peaks, duration } of decoded) {
@@ -2514,6 +2858,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
           gain: srcNow.gain,
           fadeInSec: srcNow.fadeInSec,
           fadeOutSec: srcNow.fadeOutSec,
+          ...(songTime ? { songTime: { ...songTime } } : {}),
         });
         store.cachePeaks(newClipId, peaks);
       }
@@ -2564,77 +2909,76 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
     void explodeClipToStems(modal.clipId, opts);
   }, [stemsModal, explodeClipToStems]);
 
-  /** The GM program a MIDI clip actually sounds with: clip override, else track
-   *  default, else the global instrument — the same precedence liveMixer uses. */
-  const effectiveProgramFor = useCallback((clip: AudioClip): number | undefined => {
-    const st = useEditorStore.getState();
-    const track = st.tracks.find((t) => t.id === clip.trackId);
-    const sf = useSoundfontStore.getState();
-    return clip.instrumentProgram ?? track?.instrumentProgram ?? (sf.useSoundfont ? sf.activeProgram : undefined);
+  /** Queue a MIDI clip's render (state/midiRenderQueue: one clip at a time),
+   *  writing it as the clip's cached audio: 'cache' for EDIT's own upkeep,
+   *  'keep' when the user asks to keep the audio with the clip. */
+  const rerenderMidiClipAudio = useCallback(async (clipId: string, mode: MidiRenderMode = 'cache') => {
+    try {
+      await requestMidiRender(clipId, mode);
+    } catch (e) {
+      const label = useEditorStore.getState().clips.find((c) => c.id === clipId)?.label ?? clipId;
+      logError('editor', `MIDI render failed for "${label}": ${e instanceof Error ? e.message : String(e)}`);
+    }
   }, []);
 
-  /** Re-bounce a MIDI clip's audio through its current instrument. Live playback
-   *  synthesises from the note list and already honours the program, but the three
-   *  offline bounce paths read `audioBlob` — so without this, assigning "Cello" to
-   *  a clip made it PLAY cello and EXPORT whatever was selected when it was
-   *  inserted. Re-rendering on change keeps the blob and the program in step, which
-   *  fixes every export path at once instead of patching each bounce. */
-  const rerenderMidiClipAudio = useCallback(async (clipId: string) => {
-    const clip = useEditorStore.getState().clips.find((c) => c.id === clipId);
-    if (!clip || clip.sourceKind !== 'piano-roll' || !clip.sourcePianoRoll?.length) return;
-    const program = effectiveProgramFor(clip);
-    if (program === undefined || program === clip.renderedProgram) return;
-    try {
-      await ensureSoundfontReady();
-      const bpm = clip.sourceBpm ?? useEditorStore.getState().bpm;
-      // A clip with no grid length renders to the bar line after its last note.
-      const totalSteps = clip.sourceTotalSteps
-        ?? roundUpToBar(
-          clip.sourceMeterMap ?? [],
-          Math.max(1, ...clip.sourcePianoRoll.map((n) => n.step + n.length)),
-          clip.sourcePickupSteps ?? 0,
-        );
-      // A clip whose lanes bend renders each note in its lane, so the bend survives the re-render.
-      const input = clipRenderInput(clip, totalSteps);
-      const rendered = await renderStepNotesToBlob(input.notes, bpm, totalSteps, { program, bends: input.bends });
-      const { peaks } = await computePeaks(rendered.blob, 240);
-      // Re-read: the user may have deleted or re-assigned the clip mid-render.
-      const live = useEditorStore.getState().clips.find((c) => c.id === clipId);
-      if (!live || effectiveProgramFor(live) !== program) return;
-      // Derived audio, so no undo step: undo restores clips whose bounce is
-      // stale, and this write then follows the undo with the redo stack intact.
-      applyClipRender(clipId, { audioBlob: rendered.blob, mimeType: 'audio/wav', renderedProgram: program }, peaks);
-    } catch (e) {
-      logError('editor', `Instrument re-render failed for "${clip.label}": ${e instanceof Error ? e.message : String(e)}`);
-    }
-  }, [applyClipRender, effectiveProgramFor]);
-
-  // Keep every MIDI clip's bounced audio in step with its instrument. Covers clip
-  // overrides, track defaults and the global picker in one place, so no individual
-  // instrument control has to remember to trigger a re-render.
-  // `tracks` and the soundfont store are in the dep list because a clip's
-  // effective program can change without `clips` changing at all — via a track
-  // default or the global instrument picker. Without them, reassigning the
-  // instrument at either of those levels would leave the bounced audio stale.
+  // Keep every MIDI clip's cached render in step with its notes and instrument
+  // (lib/midiRender). Covers clip overrides, track defaults and the global picker
+  // in one place, so no individual instrument control has to remember to ask for
+  // a render. `tracks` and the soundfont store are in the dep list because a
+  // clip's effective program can change without `clips` changing at all — via a
+  // track default or the global instrument picker. Without them, reassigning the
+  // instrument at either of those levels would leave a cached render stale.
   const sfActiveProgram = useSoundfontStore((s) => s.activeProgram);
   const sfEnabled = useSoundfontStore((s) => s.useSoundfont);
-  const midiClipProgramSig = useMemo(
-    () => clips.filter((c) => c.sourceKind === 'piano-roll')
-      .map((c) => `${c.id}:${effectiveProgramFor(c) ?? 'x'}:${c.renderedProgram ?? 'x'}`)
-      .join('|'),
-    [clips, tracks, sfActiveProgram, sfEnabled, effectiveProgramFor],
+  // Which MIDI tracks the next pass plays live on EDIT's synths and which play
+  // their bounce, for the status beside each track's instrument (the same plan
+  // play() makes, liveMixer planLiveMidi).
+  const liveMidiStatus = useMemo(
+    () => liveMixer.liveMidiTrackStatus(clips, tracks, { useSoundfont: sfEnabled, activeProgram: sfActiveProgram }),
+    [clips, tracks, sfActiveProgram, sfEnabled],
   );
+  // Each MIDI clip's render state (lib/midiRender): no render, a current one or
+  // a stale one, whether it plays live when heard (liveMixer liveMidiIfHeard:
+  // the plan play() makes, a muted clip read as if unmuted), and whether EDIT
+  // made its render only so it could be heard (renderAuto). A clip whose kept
+  // render went stale (a note edit, an instrument change) is re-rendered, and so
+  // is an automatic render of a clip that still cannot play live; a clip with no
+  // render that cannot play live (no program, or past the last live channel) is
+  // rendered so it can be heard; a clip that plays live with no render stays
+  // without one until an export needs it, and an automatic render it holds is
+  // dropped, so a part given an instrument stops re-rendering after every edit.
+  // Every render goes through the queue one clip at a time.
+  const midiRenderInfo = useMemo(() => {
+    const global = { useSoundfont: sfEnabled, activeProgram: sfActiveProgram };
+    const live = liveMixer.liveMidiIfHeard(clips, tracks, global);
+    const byId = new Map<string, { state: MidiRenderState; live: boolean; auto: boolean }>();
+    const wanted: string[] = [];
+    const drop: string[] = [];
+    for (const c of clips) {
+      if (!hasMidiNotes(c)) continue;
+      const track = tracks.find((t) => t.id === c.trackId);
+      const state = midiRenderState(c, track, global);
+      const isLive = live.has(c.id);
+      const auto = c.renderAuto === true && !!c.audioBlob;
+      byId.set(c.id, { state, live: isLive, auto });
+      if (auto && isLive) drop.push(c.id);
+      // The signature rides along, so an edit to a clip already waiting asks again (the queue shares the job).
+      else if (state === 'stale' || (state === 'none' && !isLive && !c.muted)) wanted.push(`${c.id}:${midiRenderSig(c)}`);
+    }
+    return { byId, wantedSig: wanted.join('|'), dropIds: drop.join('|') };
+  }, [clips, tracks, sfActiveProgram, sfEnabled]);
   useEffect(() => {
-    const stale = useEditorStore.getState().clips.filter(
-      (c) => c.sourceKind === 'piano-roll'
-        && c.sourcePianoRoll?.length
-        && effectiveProgramFor(c) !== undefined
-        && effectiveProgramFor(c) !== c.renderedProgram,
-    );
-    for (const c of stale) void rerenderMidiClipAudio(c.id);
-    // midiClipProgramSig collapses the clip list to just the program pairing, so
-    // this runs when an instrument assignment changes — not on every clip drag.
-  }, [midiClipProgramSig, effectiveProgramFor, rerenderMidiClipAudio]);
+    if (!midiRenderInfo.wantedSig) return;
+    for (const key of midiRenderInfo.wantedSig.split('|')) void rerenderMidiClipAudio(key.slice(0, key.lastIndexOf(':')));
+    // wantedSig collapses the clip list to the clips that need a render, so this
+    // runs when one starts or stops needing one, not on every clip drag.
+  }, [midiRenderInfo.wantedSig, rerenderMidiClipAudio]);
+  useEffect(() => {
+    if (!midiRenderInfo.dropIds) return;
+    const dropped = midiRenderInfo.dropIds.split('|').filter((id) => dropAutoRender(id));
+    if (dropped.length) logInfo('editor', `${dropped.length} MIDI part(s) now play live, so the audio rendered for them to be heard was dropped`);
+  }, [midiRenderInfo.dropIds]);
+  const midiQueue = useMidiRenderQueue();
 
   // Tap tempo. Averages the intervals between recent taps and writes the result to
   // the project BPM. Taps more than 2s apart start a fresh measurement, so an idle
@@ -2703,13 +3047,15 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
 
   // Render the clip's current region (offset..offset+duration) to a WAV File so the
   // backend stretches only what the clip actually plays, not the whole source.
-  const extractRegionWav = useCallback(async (clip: AudioClip): Promise<File> => {
+  const extractRegionWav = useCallback(async (asked: AudioClip): Promise<File> => {
+    // A MIDI clip with no render is rendered first (state/midiRenderQueue).
+    const clip = await clipWithAudio(asked.id);
     // 44100 puts this in the same shared-cache lane as the offline renderers, so
     // a stretch after a bounce (or a bounce after a stretch) reuses the buffer.
     // `ac` stays open past the decode — createBuffer below still needs it.
     const ac = new AudioContext({ sampleRate: 44100 });
     try {
-      const buf = await decodeClipBlob(ac, clip.audioBlob);
+      const buf = await decodeClipBlob(ac, clip.audioBlob as Blob);
       const sr = buf.sampleRate;
       const start = Math.max(0, Math.floor((clip.offsetIntoSource ?? 0) * sr));
       const len = Math.max(1, Math.min(buf.length - start, Math.ceil(clip.durationSec * sr)));
@@ -2729,93 +3075,42 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   // Time-stretch (tempo, pitch preserved) + transpose (semitones, tempo preserved)
   // through the FFmpeg backend (rubberband when available), then replace the clip's
   // audio with the result. tempo > 1 shortens the clip; pitch leaves length alone.
-  /** The tempo a clip plays at: what a beat match or stretch set, else the
-   *  library analysis of its source. Null for MIDI clips and unanalysed audio. */
-  const clipKnownBpm = useCallback((clip: AudioClip): number | null => {
-    if (clip.sourceKind === 'piano-roll') return null;
-    if (clip.bpm && clip.bpm > 0) return clip.bpm;
-    const d = clip.libraryEntryId ? useDjAnalysisStore.getState().byId[clip.libraryEntryId]?.data : undefined;
-    return d?.bpm && d.bpm > 0 ? d.bpm : null;
-  }, []);
+  // What the result writes onto the clip (its tempo, its song tie) and the beat
+  // match built on it live in lib/beatMatchRun, which a node test replays.
+  const renderTimePitch = useCallback<TimePitchRenderer>(async (clip, tempo, semitones) => {
+    const file = await extractRegionWav(clip);
+    const fd = new FormData();
+    fd.append('audio', file);
+    fd.append('effect', 'time_pitch');
+    fd.append('params', JSON.stringify({ tempo, semitones }));
+    fd.append('output_format', 'wav');
+    const res = await fetch('/api/studio/process', { method: 'POST', body: fd });
+    if (!res.ok) throw new Error(`process ${res.status}`);
+    // arrayBuffer (not res.blob) keeps the body in RAM — disk-backed blobs fail on a full drive.
+    const blob = new Blob([await res.arrayBuffer()], { type: 'audio/wav' });
+    const { peaks, duration } = await computePeaks(blob, 240);
+    return { blob, duration, peaks };
+  }, [extractRegionWav]);
 
   const applyTimePitch = useCallback(async (clipId: string, tempo: number, semitones: number) => {
-    const clip = useEditorStore.getState().clips.find((c) => c.id === clipId);
-    if (!clip) return;
-    const known = clipKnownBpm(clip);
     setTimePitchBusy(true);
     try {
-      const file = await extractRegionWav(clip);
-      const fd = new FormData();
-      fd.append('audio', file);
-      fd.append('effect', 'time_pitch');
-      fd.append('params', JSON.stringify({ tempo, semitones }));
-      fd.append('output_format', 'wav');
-      const res = await fetch('/api/studio/process', { method: 'POST', body: fd });
-      if (!res.ok) throw new Error(`process ${res.status}`);
-      // arrayBuffer (not res.blob) keeps the body in RAM — disk-backed blobs fail on a full drive.
-      const blob = new Blob([await res.arrayBuffer()], { type: 'audio/wav' });
-      const { peaks, duration } = await computePeaks(blob, 240);
-      updateClip(clipId, {
-        audioBlob: blob, mimeType: 'audio/wav', offsetIntoSource: 0, durationSec: duration, peaks,
-        // The readout follows the stretch: a 120 clip at 1.05x plays at 126.
-        bpm: known ? known * tempo : clip.bpm,
-      });
-      logInfo('editor', `Time/Pitch: ${tempo.toFixed(2)}x, ${semitones >= 0 ? '+' : ''}${semitones} st -> ${duration.toFixed(2)}s`);
-    } catch (e) {
-      logError('editor', `Time/Pitch failed: ${e instanceof Error ? e.message : e}`);
+      await runTimePitch(clipId, tempo, semitones, renderTimePitch);
     } finally {
       setTimePitchBusy(false);
     }
-  }, [clipKnownBpm, extractRegionWav, updateClip]);
+  }, [renderTimePitch]);
 
-  /** Beat match, the way a deck's SYNC works: every clip in `ids` is stretched
-   *  to `targetBpm` (pitch kept), its first analysed beat is put on the grid,
-   *  and the project tempo becomes the target so the grid agrees. One backend
-   *  render per clip, in turn. MIDI clips and clips with no known tempo are
-   *  skipped and counted in the log line. */
-  const beatMatchClips = useCallback(async (ids: string[], targetBpm: number) => {
-    if (!(targetBpm > 0)) return;
-    const live = useEditorStore.getState();
-    const subjects = ids
-      .map((id) => live.clips.find((c) => c.id === id))
-      .filter((c): c is AudioClip => !!c && c.sourceKind !== 'piano-roll');
-    if (subjects.length === 0) return;
-    const plan = beatMatchPlan(subjects.map((c) => ({ id: c.id, bpm: clipKnownBpm(c) })), targetBpm);
-    const tempoById = new Map(plan.map((step) => [step.id, step.tempo]));
-    if (Math.abs(targetBpm - live.bpm) > 0.01) setBpm(targetBpm);
-    const beatLen = 60 / targetBpm;
-    let stretched = 0;
-    let aligned = 0;
-    let unknown = 0;
-    for (const clip of subjects) {
-      const known = clipKnownBpm(clip);
-      if (known === null) {
-        unknown += 1;
-        continue;
-      }
-      const tempo = tempoById.get(clip.id) ?? 1;
-      // The beat list describes the library source. A clip whose audio a
-      // stretch already rendered has lost that mapping, so it gets the tempo only.
-      const beats = !clip.bpm && clip.libraryEntryId ? useDjAnalysisStore.getState().byId[clip.libraryEntryId]?.data?.beats : null;
-      const first = firstBeatInClip(beats, clip.offsetIntoSource, clip.durationSec, tempo);
-      if (tempo !== 1) {
-        await applyTimePitch(clip.id, tempo, 0);
-        stretched += 1;
-      }
-      const now = useEditorStore.getState().clips.find((c) => c.id === clip.id);
-      if (!now) continue;
-      const patch: Partial<AudioClip> = {};
-      const start = alignedStart(now.startSec, first, beatLen);
-      if (Math.abs(start - now.startSec) > 1e-6) {
-        patch.startSec = start;
-        aligned += 1;
-      }
-      if (!now.bpm) patch.bpm = known * tempo;
-      if (Object.keys(patch).length > 0) updateClip(clip.id, patch);
+  /** Beat match, the way a deck's SYNC works (lib/beatMatchRun runBeatMatch):
+   *  `toProject` targets the arrangement's own tempo. */
+  const beatMatchClips = useCallback(async (ids: string[], targetBpm: number, toProject = false) => {
+    setTimePitchBusy(true);
+    try {
+      await runBeatMatch(ids, targetBpm, toProject, renderTimePitch);
+    } finally {
+      setTimePitchBusy(false);
     }
-    const skipped = unknown > 0 ? `, ${unknown} skipped (no tempo known; analyse them in the library first)` : '';
-    logInfo('editor', `Beat match to ${Math.round(targetBpm)} bpm: ${stretched} stretched, ${aligned} moved onto the grid${skipped}`);
-  }, [applyTimePitch, clipKnownBpm, setBpm, updateClip]);
+  }, [renderTimePitch]);
 
   // The clip / track multi-selection lives in editorStore (batch 11), not local
   // state: EDIT unmounts on a tab switch and a local selection died with it.
@@ -2847,6 +3142,8 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   const clickProfile = useTimelinePrefs((s) => s.clickProfile);
   /** Grid style (F05): tier opacities, bar width, lane-divider alpha. */
   const gridStyle = useTimelinePrefs((s) => s.grid);
+  /** Each track's volume drawn over its lane, with its keyframes (TrackVolumeLine). */
+  const showVolumeLine = useTimelinePrefs((s) => s.showVolumeLine);
   /** Redraw key for the canvas grid: its line colour comes from the theme. */
   const editThemeId = useEditThemeStore((s) => s.themeId);
 
@@ -2915,6 +3212,26 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   // opens. This flag is what makes the menu re-render once the startup load
   // finishes, so "Audio from Library" stops reading as an empty library.
   const libraryLoaded = useLibraryStore((s) => s.loaded);
+  /** The "Empty MIDI part…" dialog: which track (null = a new one), the second
+   *  the menu opened at, and where the dialog opens. */
+  const [newPart, setNewPart] = useState<{ trackId: string | null; atSec: number; x: number; y: number } | null>(null);
+  const newPartId = `edit-new-part-${useId().replace(/:/g, '')}`;
+  const newPartRef = useRef<HTMLDivElement>(null);
+  const newPartOpen = newPart !== null;
+  // A press outside the dialog closes it, as the meter panel does.
+  useEffect(() => {
+    if (!newPartOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (newPartRef.current?.contains(e.target as Node)) return;
+      setNewPart(null);
+    };
+    let attached = false;
+    const timer = window.setTimeout(() => { attached = true; window.addEventListener('mousedown', onDown); }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      if (attached) window.removeEventListener('mousedown', onDown);
+    };
+  }, [newPartOpen]);
   const [inpaintPrompt, setInpaintPrompt] = useState('');
   const [inpaintSteps, setInpaintSteps] = useState(8);
   const [inpaintSeed, setInpaintSeed] = useState(-1);
@@ -3043,15 +3360,17 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   const submitInpaint = async () => {
     const sel = useEditorStore.getState().inpaintSelection;
     if (!sel) return;
-    const clip = useEditorStore.getState().clips.find((c) => c.id === sel.clipId);
-    if (!clip) return;
+    if (!useEditorStore.getState().clips.some((c) => c.id === sel.clipId)) return;
 
     // Always crop the audio to exactly the visible clip region before sending.
     // This guarantees mask coordinates are relative to the start of the audio
     // the model receives, regardless of offsetIntoSource (split/trim clips).
     let croppedAudio: Blob;
+    let clip: AudioClip;
     try {
-      croppedAudio = await cropAudioBlob(clip.audioBlob, clip.offsetIntoSource, clip.durationSec);
+      // A MIDI clip with no render is rendered first (state/midiRenderQueue).
+      clip = await clipWithAudio(sel.clipId);
+      croppedAudio = await cropAudioBlob(clip.audioBlob as Blob, clip.offsetIntoSource, clip.durationSec);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       logError('editor', `Inpaint: failed to crop audio: ${msg}`);
@@ -3085,7 +3404,15 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
         let detail = '';
         try {
           const body = await res.json() as { detail?: unknown };
-          detail = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail ?? '');
+          const message = (body.detail as { message?: unknown } | null)?.message;
+          detail = typeof body.detail === 'string'
+            ? body.detail
+            : typeof message === 'string'
+              ? message
+              : JSON.stringify(body.detail ?? '');
+          // Another copy's Magenta engine holds the GPU: its card names the
+          // engine and offers to stop it.
+          handleEngineElsewhere(body, 'Stable Audio cannot load beside it.');
         } catch {
           try { detail = await res.text(); } catch { /* body already consumed */ }
         }
@@ -3301,8 +3628,11 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
     const title = (c: AudioClip) => c.label || tracks.find((t) => t.id === c.trackId)?.name || 'clip';
     const morph = useMorphStore.getState();
     try {
-      await morph.loadA({ id: `clip:${donor.id}`, title: title(donor), blob: donor.audioBlob });
-      await morph.loadB({ id: `clip:${host.id}`, title: title(host), blob: host.audioBlob });
+      // A MIDI clip with no render is rendered first (state/midiRenderQueue).
+      const donorAudio = await clipWithAudio(donor.id);
+      const hostAudio = await clipWithAudio(host.id);
+      await morph.loadA({ id: `clip:${donor.id}`, title: title(donor), blob: donorAudio.audioBlob as Blob });
+      await morph.loadB({ id: `clip:${host.id}`, title: title(host), blob: hostAudio.audioBlob as Blob });
     } catch (e) {
       logError('edit', `Bleed: could not load the pair — ${e instanceof Error ? e.message : String(e)}`);
       return;
@@ -3519,7 +3849,9 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
     try {
       const ctx = getEngineCtx();
       if (ctx.state === 'suspended') void ctx.resume();
-      const audioBuf = await decodeClipBlob(ctx, clip.audioBlob);
+      // A MIDI clip with no render is rendered first (state/midiRenderQueue).
+      const withAudio = await clipWithAudio(clip.id);
+      const audioBuf = await decodeClipBlob(ctx, withAudio.audioBlob as Blob);
       const src = ctx.createBufferSource();
       src.buffer = audioBuf;
       // Route through the shared master → analyser → destination chain. No gain
@@ -3618,21 +3950,21 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
     }
   }, [getActionClips, setSelectedClips, splitClipAt]);
 
-  /** One nudge step: the snap grid when snapping is on, else a flat 50ms.
+  /** One nudge step: one division of the snap grid where `atSec` sits (a bar
+   *  of the meter there for 'Bar', at the tempo there), else a flat 50ms.
    *  Shift multiplies by 4 for coarse moves. */
-  const nudgeStepSec = useCallback((coarse: boolean): number => {
-    const { snap: s, bpm: b } = useEditorStore.getState();
-    const step = snapStepSec(s, b) ?? 0.05;
+  const nudgeStepSec = useCallback((coarse: boolean, atSec: number): number => {
+    const step = snapStepSecAt(useEditorStore.getState(), atSec) ?? 0.05;
     return coarse ? step * 4 : step;
   }, []);
 
   const nudgeSelectedClips = useCallback((dir: -1 | 1, coarse: boolean) => {
     const sel = getActionClips();
     if (sel.length === 0) return;
-    const delta = nudgeStepSec(coarse) * dir;
     // Clamp as a group so a nudge left never collapses the selection's internal
     // spacing against t=0 — the whole block stops when its earliest clip hits 0.
     const earliest = Math.min(...sel.map((c) => c.startSec));
+    const delta = nudgeStepSec(coarse, earliest) * dir;
     const applied = Math.max(delta, -earliest);
     if (applied === 0) return;
     sel.forEach((c) => updateClip(c.id, { startSec: Math.max(0, c.startSec + applied) }));
@@ -4038,12 +4370,15 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   ]);
 
   // --- Wheel (F08): the selected profile in useTimelinePrefs decides what each
-  // modifier does. theDAW default: wheel = time zoom, Ctrl/Cmd = fine time
-  // zoom, Shift = horizontal scroll, Alt = vertical scroll, Ctrl/Cmd+Shift =
-  // lane height. Zooms go through requestZoom (edit-cursor anchored), one per
+  // modifier does; the gesture itself is read by lib/editWheel. theDAW default
+  // (EDIT_WHEEL_BINDINGS): wheel = vertical scroll, Shift = horizontal scroll,
+  // Ctrl (Cmd on macOS) = time zoom, Alt = track height, Ctrl+Shift = fine
+  // time zoom. The lane scroller and the track header column share one
+  // handler. Zooms go through requestZoom (edit-cursor anchored), one per
   // frame. Form fields and anything under [data-wheel-passthrough] (editable
-  // automation lanes, popovers) keep their own wheel; so does any gesture the
-  // profile does not handle — preventDefault only when the editor acts.
+  // automation lanes, popovers) keep their own wheel, as does a child that
+  // already consumed the event (a focused header knob); so does any gesture
+  // the profile does not handle; preventDefault only when the editor acts.
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
   /** The mounted scroller as state, so effects that attach listeners re-run
    *  when it (re)mounts instead of depending on mount order. */
@@ -4055,7 +4390,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   const wheelHandlerRef = useRef<(e: WheelEvent) => void>(() => {});
   const wheelHandler = (e: WheelEvent) => {
     const el = timelineScrollRef.current;
-    if (!el) return;
+    if (!el || e.defaultPrevented) return;
     const target = e.target instanceof Element ? e.target : null;
     if (isWheelExcludedTarget(target)) return;
     const prefs = useTimelinePrefs.getState();
@@ -4092,7 +4427,14 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
     if (!scrollerEl) return;
     const onWheel = (e: WheelEvent) => wheelHandlerRef.current(e);
     scrollerEl.addEventListener('wheel', onWheel, { passive: false });
-    return () => scrollerEl.removeEventListener('wheel', onWheel);
+    // The track header column mounts in the same body as the scroller and
+    // mirrors its scrollTop, so a wheel over the headers moves the lanes too.
+    const headerEl = trackHeaderScrollRef.current;
+    headerEl?.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      scrollerEl.removeEventListener('wheel', onWheel);
+      headerEl?.removeEventListener('wheel', onWheel);
+    };
   }, [scrollerEl]);
 
   /* Visible window of the scroller (local px), for the grid window, the ruler's
@@ -4143,6 +4485,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   const addInputUid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const addAudioInputId = `editor-add-audio-${addInputUid}`;
   const addMidiInputId = `editor-add-midi-${addInputUid}`;
+  const addMidiTracksInputId = `editor-add-midi-tracks-${addInputUid}`;
 
   /** The range menu when a right-click at (`sec`, `trackId`) lands inside the
    *  time range; true when it opened. Opening it changes no selection. */
@@ -4202,20 +4545,27 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   // Signature of everything that affects the rendered master, so a frozen render
   // can be flagged stale after edits (and re-renders are skipped when unchanged).
   // The rule lives in editorStore.freezeSignature, with the test that holds it
-  // to every field a renderer reads.
+  // to every field a renderer reads; `documentFreezeSignature` is the same call
+  // the freeze stamps its render with.
   const freezeSig = useMemo(
-    () => freezeSignature({ clips, tracks, masterFxChain, masterVstChain, bpm: editorBpm }),
-    [clips, tracks, masterFxChain, masterVstChain, editorBpm],
+    () => documentFreezeSignature(
+      { clips, tracks, masterFxChain, masterVstChain, bpm: editorBpm, buses, routing, automationLanes },
+      // A MIDI clip with no program of its own or on its track renders through the picker.
+      { useSoundfont: sfEnabled, activeProgram: sfActiveProgram },
+    ),
+    [clips, tracks, masterFxChain, masterVstChain, editorBpm, buses, routing, automationLanes, sfEnabled, sfActiveProgram],
   );
 
   const frozenStale = !frozenMaster || frozenMaster.sig !== freezeSig;
 
-  // Queue the master VST freeze — the full-fidelity master bounce, then one
-  // /api/vst/process-file hop per enabled master VST, in series — and wait for
-  // the printed blob. Both halves run in `runStemJob`.
+  // Queue the master VST freeze — the full-fidelity master bounce with every
+  // track's and bus's VST3 inserts printed in place, then one
+  // /api/vst/process-file hop per enabled master VST, in chain order — and wait
+  // for the printed blob. All of it runs in `runStemJob`.
   const renderFrozenMaster = useCallback(async (): Promise<Blob | null> => {
     const st = useEditorStore.getState();
-    const vsts = st.masterVstChain.filter((e) => e.enabled && e.vst);
+    // The entries the print runs through a host, by the rule the print itself uses.
+    const vsts = st.masterVstChain.filter((e) => e.enabled && !!e.vst?.plugin_path);
     if (vsts.length === 0) {
       logError('editor', 'Add a master VST before rendering.');
       return null;
@@ -4266,10 +4616,10 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   }, [renderFrozenMaster]);
 
   // --- Per-track VST freeze ---------------------------------------------------
-  // Browser audio can't host VST3 live (the plugins run in pedalboard on the
-  // backend), so "freezing" a track renders it offline — its clips + live rack
-  // FX baked locally, then its VST3 chain applied in series on the backend — into
-  // one printed stem the normal clip path plays back. Mirrors the master freeze,
+  // An offline render cannot host a VST3, so "freezing" a track renders it
+  // offline — its clips and rack FX baked locally, each VST3 printed on the
+  // backend at its place in the chain — into one printed stem the normal clip
+  // path plays back. Mirrors the master freeze,
   // and shares its runner: both are `freeze` jobs, told apart by `job.trackId`
   // (see `runStemJob` at the top of this file).
 
@@ -4284,7 +4634,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
       logError('editor', 'Track has no clips to freeze.');
       return;
     }
-    const hasVsts = (track.fxChain ?? []).some((e) => e.enabled && e.effect === 'vst3' && e.vst);
+    const hasVsts = activeTrackInstrument(track) !== null || (track.fxChain ?? []).some((e) => e.enabled && e.effect === 'vst3' && e.vst);
     enqueueBounce({
       kind: 'freeze',
       trackId,
@@ -4407,14 +4757,14 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
 
     if (edge === 'move' && (e.ctrlKey || e.metaKey)) {
       const ids = selectedClipIds.includes(clipId) ? selectedClipIds : [clipId];
-      const dragItems: AudioDragItem[] = ids
+      const picked = ids
         .map((id) => clips.find((c) => c.id === id))
-        .filter((c): c is AudioClip => !!c)
-        .map((c) => ({
-          blob: c.audioBlob,
-          mimeType: c.mimeType,
-          label: c.label,
-        }));
+        .filter((c): c is AudioClip => !!c);
+      // A press renders nothing: a Ctrl+click selects and a Ctrl+drag inside
+      // the timeline copies, and neither needs audio. A drag that leaves the
+      // timeline hands over the audio the clips have now, and renders the MIDI
+      // parts with no current render for that drag only (state/clipDragOut).
+      const plan = planClipDragOut(picked, tracks, getGlobalVoice());
       opRef.current = {
         kind: 'ctrl-drag-pending',
         clipId,
@@ -4424,7 +4774,8 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
         initialDurationSec: clip.durationSec,
         initialOffsetIntoSource: clip.offsetIntoSource,
         initialTrackIndex: Math.max(0, tracks.findIndex((t) => t.id === clip.trackId)),
-        dragItems,
+        dragItems: plan.items,
+        dragRenderIds: plan.renderIds,
         shiftKey: e.shiftKey,
       };
       return;
@@ -4530,8 +4881,12 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
 
     // A copy-drag that LEAVES the timeline becomes the drag to another surface it has always been
     // (the library, another tab's drop zone): the copies are taken back and the app-level drag
-    // starts with the ORIGINAL clips' audio.
-    if (op.kind === 'move' && op.dragItems && op.dragItems.length > 0) {
+    // starts with the ORIGINAL clips' audio. MIDI parts with no current render are rendered for
+    // this drag (state/clipDragOut: the MIDI render queue, one at a time, muted ones too): the
+    // drop takes them as they land, and once the drag is over the decoded audio of the renders
+    // made for it alone is freed. A part that plays live keeps no render from the drag.
+    const dragPlan = { items: op.dragItems ?? [], renderIds: op.dragRenderIds ?? [] };
+    if (op.kind === 'move' && dragOutHasContent(dragPlan)) {
       const box = timelineScrollRef.current?.getBoundingClientRect();
       const margin = 24;
       if (
@@ -4545,7 +4900,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
         }
         opRef.current = null;
         showLaneInsert(null);
-        useExternalDragStore.getState().begin(op.dragItems);
+        beginClipDragOut(dragPlan);
         return;
       }
     }
@@ -4748,9 +5103,12 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
    *
    *  `libraryEntryId` is passed through because it is what later unlocks the
    *  clip's bpm/key readout and the stems explode path — a library-sourced clip
-   *  that loses it looks like a bare recording. */
+   *  that loses it looks like a bare recording. `songEntryId` names the song a
+   *  stem was separated from; the clip is tied to that song's analysis (or to
+   *  its own entry's, for library audio) so SYNC and "Use song tempo" read its
+   *  tempo, beats and downbeats (lib/songTimeLink). */
   const placeAudioOnTrack = async (
-    audio: { label: string; mimeType?: string; entryId?: string; fallbackDuration?: number; fetch: () => Promise<Blob> },
+    audio: { label: string; mimeType?: string; entryId?: string; songEntryId?: string; fallbackDuration?: number; fetch: () => Promise<Blob> },
     targetTrack: EditorTrack,
     startSec: number,
     verb = 'Dropped',
@@ -4769,6 +5127,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
       startSec,
       color: targetTrack.color,
       libraryEntryId: audio.entryId,
+      songTime: linkSongTime(audio.songEntryId ?? audio.entryId),
     });
     cachePeaks(clipId, peaks);
     logInfo('editor', `${verb} ${audio.label} on ${targetTrack.name} at ${startSec.toFixed(2)}s`);
@@ -4815,6 +5174,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
     const entryId = dt.getData(LIBRARY_ID_MIME);
     const midiId = dt.getData(MIDI_ID_MIME);
     const stemId = dt.getData(STEM_ID_MIME);
+    const stemSongId = dt.getData(STEM_SONG_MIME);
     const midiLabel = dt.getData('text/plain') || 'midi';
     const stemLabel = dt.getData('text/plain') || 'stem';
     const fromDesktop = !entryId && !midiId && !stemId;
@@ -4842,6 +5202,8 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
           midiLabel,
           startSec,
           droppedBelowAllTracks ? null : (tracks[laneIdx]?.id ?? null),
+          // A library MIDI row transcribes a song (or one of its stems): its id names the stem.
+          { stem: midiId, fromAudio: true },
         );
       } catch (err) {
         logError('editor', `MIDI drop failed for ${midiLabel}: ${err instanceof Error ? err.message : String(err)}`);
@@ -4863,6 +5225,8 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
           {
             label: stemLabel,
             mimeType: 'audio/wav',
+            // The song the stem was separated from: the clip reads its analysis.
+            songEntryId: stemSongId || undefined,
             // The shared retrying fetcher, like every other stem-audio read:
             // it status-checks (a 404/500 body would otherwise become a Blob
             // that only fails later in computePeaks) and rides out the
@@ -5363,11 +5727,15 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
     // were all deleted is still a roll, and opening it is how you put notes back.
     if (!isMidiClip(clip)) return;
     // The roll's own notes with their lanes, meter map and pickup; a clip bounced
-    // before the roll had a meter opens as 4/4 on a whole number of bars.
-    const args = clipRollLoad(clip);
+    // before the roll had a meter opens as 4/4 on a whole number of bars. The
+    // clips of its other roll parts open with it, one part each (lib/rollClip
+    // clipPartsLoad); a clip bounced before parts opens as one part.
+    const { clips, tracks } = useEditorStore.getState();
+    const args = clipPartsLoad(clip, clips, tracks);
     usePianoRollStore.getState().loadFromClip(...args);
     useBottomPanelStore.getState().showTab('midi');
-    logInfo('editor', `Editing clip ${clip.id.slice(0, 8)} in MIDI (${args[1].length} notes)`);
+    const partCount = args[8]?.tracks.length ?? 1;
+    logInfo('editor', `Editing clip ${clip.id.slice(0, 8)} in MIDI (${args[1].length} notes${partCount > 1 ? `, ${partCount} parts` : ''})`);
   }, []);
 
   /** Open the AUDIO EDIT drawer on a clip and bring its tab up (F19). */
@@ -5450,6 +5818,8 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
       const store = useEditorStore.getState();
       const label = `${live.label} · ${ref.name}`;
       const color = STEM_TRACK_COLORS[ref.name] ?? live.color;
+      // The stem is the time of the clip's library entry it was separated from.
+      const songTime = stemsSongTime(live, live.libraryEntryId);
       // The track and its clip are ONE undo step.
       beginUndoStep();
       const trackId = store.addTrack({ name: label, color });
@@ -5464,6 +5834,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
         gain: live.gain,
         fadeInSec: live.fadeInSec,
         fadeOutSec: live.fadeOutSec,
+        ...(songTime ? { songTime } : {}),
       });
       store.cachePeaks(newClipId, peaks);
       logInfo('editor', `Inserted stem "${ref.name}" beside "${live.label}"`);
@@ -5563,99 +5934,38 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
 
   /** Turn picked MIDI bytes into a piano-roll clip at `startSec` — on
    *  `targetTrackId` when one is given, otherwise on a new track. Live-playable
-   *  and editable in the Piano Roll either way. */
+   *  and editable in the Piano Roll either way. The clip plays the file's own
+   *  program, a drum file on a drum track (lib/midiClipPlace); `source` names a
+   *  LIBRARY row's stem and marks its notes as timed against the song's audio. */
   const addMidiClipFromBytes = useCallback(async (
     bytes: ArrayBuffer,
     label: string,
     startSec: number,
     targetTrackId?: string | null,
+    source?: { stem?: string; fromAudio?: boolean },
   ) => {
     try {
-      const data = parseMidi(new Uint8Array(bytes));
-      const stepTicks = (data.ppq || 480) / 4;
-      const notes: PianoNote[] = [];
-      for (const tr of data.tracks) {
-        for (const n of tr.notes) {
-          notes.push({
-            id: `imp-${Math.random().toString(36).slice(2)}-${notes.length}`,
-            note: n.note,
-            step: Math.round(n.tick / stepTicks),
-            length: Math.max(1, Math.round(n.durationTicks / stepTicks)),
-            velocity: n.velocity,
-          });
-        }
-      }
-      if (notes.length === 0) {
+      // The file as the roll reads it: each note at its own ticks, each bending
+      // channel in its own lane with its curve, the file's time signatures and
+      // pickup (4/4 when it has none) and its tempo; the clip ends on the bar
+      // line after its last note. The track, the clip and the file's markers
+      // on the timeline are one undo step.
+      const done = placeMidiFileClip(
+        parseMidi(new Uint8Array(bytes)),
+        { label, startSec, targetTrackId, ...(source?.stem ? { stem: source.stem } : {}), ...(source?.fromAudio ? { fromAudio: true } : {}) },
+        { global: getGlobalVoice },
+      );
+      if (!done) {
         logError('editor', `No notes in "${label}"`);
         return;
       }
-      const bpm = Math.round(data.bpm) || 120;
-      // The file's time signatures and pickup (4/4 when it has none); the clip
-      // ends on the bar line after its last note.
-      const { map: meterMap, pickupSteps } = midiEventsToMeterMap(data.timeSignatures ?? [], data.ppq || 480);
-      const lastStep = notes.reduce((m, n) => Math.max(m, n.step + n.length), 0);
-      const totalSteps = roundUpToBar(meterMap, Math.max(1, lastStep), pickupSteps);
-      const globalProgram = isSoundfontActive() ? getActiveProgram() : undefined;
-      const nominalDuration = totalSteps * (60 / Math.max(40, bpm) / 4);
-      const blob = silentWavBlob();
-      // Land on the track the user pointed at; make one only when there is
-      // none. Until this parameter existed every MIDI insert called addTrack,
-      // so "add to track" never added to the track that was right-clicked.
-      const existing = targetTrackId
-        ? useEditorStore.getState().tracks.find((t) => t.id === targetTrackId)
-        : undefined;
-      // An existing track's own instrument wins, the same order
-      // `effectiveProgramFor` resolves at playback. Matching it here means the
-      // `renderedProgram` written below is already right and the instrument-sync
-      // effect has nothing to re-render.
-      const program = existing?.instrumentProgram ?? globalProgram;
-      const trackId = existing?.id ?? addTrack({ name: label, instrumentProgram: program });
-      const track = useEditorStore.getState().tracks.find((t) => t.id === trackId);
-      const color = track?.color ?? '#a855f7';
-      const clipId = addClipToTrack({
-        trackId,
-        label,
-        audioBlob: blob,
-        mimeType: 'audio/wav',
-        sourceDuration: nominalDuration,
-        offsetIntoSource: 0,
-        durationSec: nominalDuration,
-        startSec: Math.max(0, startSec),
-        color,
-        sourceKind: 'piano-roll',
-        sourcePianoRoll: notes,
-        sourceBpm: bpm,
-        sourceTotalSteps: totalSteps,
-        sourceMeterMap: meterMap,
-        sourcePickupSteps: pickupSteps,
-        instrumentProgram: program,
-      });
-      logInfo('editor', `Added MIDI "${label}" (${notes.length} notes) to ${track?.name ?? 'a new track'} at ${startSec.toFixed(2)}s; rendering audio in background…`);
-      void (async () => {
-        const started = performance.now();
-        try {
-          const rendered = await renderStepNotesToBlob(notes, bpm, totalSteps, { program });
-          const { peaks } = await computePeaks(rendered.blob, 240);
-          // The bounce is derived from the clip's notes, so it adds no undo step
-          // of its own (see applyClipRender).
-          applyClipRender(clipId, {
-            audioBlob: rendered.blob,
-            mimeType: 'audio/wav',
-            sourceDuration: rendered.duration,
-            durationSec: rendered.duration,
-            // Record what this bounce actually contains so the instrument-sync
-            // effect doesn't immediately re-render a clip that is already correct.
-            renderedProgram: program,
-          }, peaks);
-          logInfo('editor', `MIDI audio ready for "${label}" in ${(performance.now() - started).toFixed(0)}ms`);
-        } catch (renderErr) {
-          logError('editor', `MIDI audio render failed for "${label}": ${renderErr instanceof Error ? renderErr.message : String(renderErr)}`);
-        }
-      })();
+      const report = midiClipPlacedReport(done, label, startSec);
+      for (const line of report.info) logInfo('editor', line);
+      for (const line of report.warn) logWarn('editor', line);
     } catch (err) {
       logError('editor', `Add MIDI failed: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }, [addTrack, addClipToTrack, applyClipRender]);
+  }, []);
 
   /* -- "Add to track" ------------------------------------------------------
      One dispatcher behind the timeline menu, the track-header menu and the two
@@ -5675,6 +5985,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   const pendingSystemAdd = useRef<AddToTrackTarget | null>(null);
   const audioFileInputRef = useRef<HTMLInputElement | null>(null);
   const midiFileInputRef = useRef<HTMLInputElement | null>(null);
+  const midiTracksInputRef = useRef<HTMLInputElement | null>(null);
 
   /** Library entries -> clips. The first lands where the user pointed; further
    *  files of a multi-file pick get a track each, the rule onTimelineDrop uses. */
@@ -5696,7 +6007,8 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   /** Whatever the picker handed back, on the target track. */
   const placePick = async (pick: LibraryPick, target: AddToTrackTarget) => {
     if (pick.kind === 'midi') {
-      await addMidiClipFromBytes(pick.bytes, pick.label, target.atSec, target.trackId);
+      // A library row is a song's transcription; a file from disk is whatever it is.
+      await addMidiClipFromBytes(pick.bytes, pick.label, target.atSec, target.trackId, pick.row ? { stem: pick.row.midi_path ?? pick.row.id, fromAudio: true } : undefined);
       return;
     }
     const track = resolveAddTarget(target.trackId, pick.label);
@@ -5711,6 +6023,8 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
           {
             label: pick.label,
             mimeType: 'audio/wav',
+            // The song the stem was separated from: the clip reads its analysis.
+            songEntryId: pick.row.parent_id || undefined,
             fetch: () => fetchBlobWithRetry(pick.url, { label: pick.label }),
           },
           track,
@@ -5738,6 +6052,17 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
     try {
       const bytes = await file.arrayBuffer();
       await addMidiClipFromBytes(bytes, midiFileLabel(file.name), target.atSec, target.trackId);
+    } catch (err) {
+      logError('editor', `Could not read ${file.name}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  /** "MIDI file as tracks": every part of the file on a new track of its own at the clicked time (lib/midiImportTracks). */
+  const onAddMidiTracksFiles = async (files: File[], target: AddToTrackTarget | null) => {
+    const file = files[0];
+    if (!target || !file) return;
+    try {
+      await importMidiBytesAsTracks(await file.arrayBuffer(), midiFileLabel(file.name), target.atSec);
     } catch (err) {
       logError('editor', `Could not read ${file.name}: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -5791,6 +6116,14 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
         pendingSystemAdd.current = target;
         midiFileInputRef.current?.click();
         return;
+      case 'midi-tracks':
+        pendingSystemAdd.current = target;
+        midiTracksInputRef.current?.click();
+        return;
+      case 'midi-empty':
+        // The menu's own anchor, as the library picker takes it.
+        setNewPart({ trackId: target.trackId, atSec: target.atSec, x: at?.x ?? 240, y: at?.y ?? 160 });
+        return;
       case 'paste':
         pasteClips({ atSec: target.atSec, trackId: target.trackId ?? undefined });
         return;
@@ -5839,7 +6172,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   const selectedClip = clips.find((c) => c.id === selectedClipId) ?? null;
 
   /** Lanes content height (local px): every lane, the drop slot, the master strip. */
-  const lanesHeightPx = tracks.length * trackH + 34 + (automationEdit ? MASTER_STRIP_H : 0);
+  const lanesHeightPx = tracks.length * trackH + 34 + (automationEdit ? MASTER_STRIP_H * (1 + busLaneStrips.length) : 0);
   /** Seconds the grid, the ruler's time ticks and its bar numbers cover
    *  (null until measured). Windowed to the viewport (+ padding), never the
    *  whole session — see rulerTimeTicks' own note on why that matters. */
@@ -5848,9 +6181,22 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
     () => (gridWindow ? rulerTimeTicks({ startSec: gridWindow.startSec, endSec: gridWindow.endSec, zoom }) : []),
     [gridWindow, zoom],
   );
+  // Bar numbers under the arrangement's meter and tempo maps: bar 17 after
+  // eight bars of 7/8 sits where those bars end, not where 4/4 would put it.
   const barLabels = gridWindow
-    ? rulerBarLabels({ startSec: gridWindow.startSec, endSec: gridWindow.endSec, bpm: projectBpm, zoom })
+    ? editRulerBars({ startSec: gridWindow.startSec, endSec: gridWindow.endSec, zoom, tempoMap: arrangementTempoMap, meterMap: arrangementMeterMap, minPx: RULER_BAR_LABEL_MIN_PX })
     : [];
+  /** The time range's readout, and the ruler px its pill can cover. It sits in
+   *  the ruler's time row, so the timecodes under it hide. */
+  const rangeReadout = timeSelection ? formatRangeReadout(timeSelection) : null;
+  const rangeReadoutSpan = timeSelection && rangeReadout ? rulerReadoutSpanPx(timeSelection.startSec, zoom, rangeReadout) : null;
+  const meterFlags = gridWindow
+    ? editMeterFlags({ tempoMap: arrangementTempoMap, meterMap: arrangementMeterMap }, gridWindow.startSec, gridWindow.endSec)
+    : [];
+  const tempoFlags = gridWindow
+    ? editTempoFlags({ tempoMap: arrangementTempoMap, meterMap: arrangementMeterMap }, gridWindow.startSec, gridWindow.endSec)
+    : [];
+  const meterFlagBars = new Set(meterFlags.map((f) => f.bar + 1));
   /** Is this clip's action menu the one on screen? (`aria-expanded` for its trigger buttons.) */
   const clipMenuOpenFor = (clipId: string): boolean => clipMenu.position !== null && clipMenu.payload?.clipId === clipId;
   /** Open a clip's menu under one of its header buttons (compact / handle chrome). */
@@ -6088,8 +6434,8 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
   return (
     <div data-keyscope="edit-timeline" className="hardware-card h-full flex flex-col bg-black/40 overflow-hidden" ref={containerRef}>
       {/* Editor Toolbar */}
-      <div data-tour="edit-toolbar" className="flex items-center justify-between p-2 border-b border-white/5 bg-black/20 shrink-0">
-        <div className="flex items-center gap-3">
+      <div data-tour="edit-toolbar" className="flex flex-wrap items-center gap-y-2 p-2 border-b border-white/5 bg-black/20 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 gap-y-2">
           {/* The surface play key leads the toolbar with stop right after it,
               the spot every surface that plays keeps its play in. */}
           <div className="flex items-center gap-1">
@@ -6117,14 +6463,14 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
           <div className="flex bg-black/40 p-0.5 rounded border border-white/5 gap-0.5">
             <button
               onClick={() => setTool('move')}
-              className={`p-1 px-2 rounded transition-colors ${tool === 'move' ? 'bg-purple-600/30 text-purple-200 border border-purple-500/40' : 'text-zinc-500 hover:text-white hover:bg-white/5'}`}
+              className={`p-1 px-1.5 rounded transition-colors ${tool === 'move' ? 'bg-purple-600/30 text-purple-200 border border-purple-500/40' : 'text-zinc-500 hover:text-white hover:bg-white/5'}`}
               title="Move tool: drag clips"
             >
               <Move className="w-3 h-3" />
             </button>
             <button
               onClick={() => setTool('cut')}
-              className={`p-1 px-2 rounded transition-colors ${tool === 'cut' ? 'bg-purple-600/30 text-purple-200 border border-purple-500/40' : 'text-zinc-500 hover:text-white hover:bg-white/5'}`}
+              className={`p-1 px-1.5 rounded transition-colors ${tool === 'cut' ? 'bg-purple-600/30 text-purple-200 border border-purple-500/40' : 'text-zinc-500 hover:text-white hover:bg-white/5'}`}
               title="Cut tool: click a clip to split it at that point"
             >
               <Scissors className="w-3 h-3" />
@@ -6137,7 +6483,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
               disabled={!canUndo}
               aria-label="Undo"
               title="Undo (Ctrl+Z)"
-              className="p-1 px-2 rounded transition-colors text-zinc-500 hover:text-white hover:bg-white/5 disabled:opacity-30 disabled:pointer-events-none"
+              className="p-1 px-1.5 rounded transition-colors text-zinc-500 hover:text-white hover:bg-white/5 disabled:opacity-30 disabled:pointer-events-none"
             >
               <Undo2 className="w-3 h-3" />
             </button>
@@ -6146,53 +6492,32 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
               disabled={!canRedo}
               aria-label="Redo"
               title="Redo (Ctrl+Shift+Z)"
-              className="p-1 px-2 rounded transition-colors text-zinc-500 hover:text-white hover:bg-white/5 disabled:opacity-30 disabled:pointer-events-none"
+              className="p-1 px-1.5 rounded transition-colors text-zinc-500 hover:text-white hover:bg-white/5 disabled:opacity-30 disabled:pointer-events-none"
             >
               <Redo2 className="w-3 h-3" />
             </button>
           </div>
 
-          <button
-            onClick={openInpaintPanel}
-            disabled={!inpaintSelection}
-            className={`p-1 px-2 rounded border transition-colors disabled:opacity-30 disabled:pointer-events-none
-              ${inpaintSelection ? 'bg-purple-600/20 border-purple-500/40 text-purple-300 hover:bg-purple-600/30' : 'border-white/5 text-zinc-500'}`}
-            title="Inpaint selected region (Ctrl+P)"
-          >
-            <Paintbrush className="w-3 h-3" />
-          </button>
-
-          <div className="flex items-center gap-1.5 px-2 py-0.5 bg-black/40 border border-white/5 rounded">
-            <Magnet className={`w-3 h-3 ${snap === 'off' ? 'text-zinc-700' : 'text-purple-300'}`} />
+          <div className="flex items-center gap-1 px-1.5 py-0.5 bg-black/40 border border-white/5 rounded">
             {/* BPM lives next to the snap picker because the grid divisions are
                 defined in terms of it — a bar/triplet grid is meaningless without
                 a tempo the user can actually set. */}
-            <label htmlFor="editor-bpm" className="text-[9px] font-mono uppercase text-zinc-500">bpm</label>
-            <input
-              id="editor-bpm"
-              name="editor-bpm"
-              type="number"
-              min={40}
-              max={240}
-              step={1}
-              value={Math.round(projectBpm)}
-              onChange={(e) => { const v = Number(e.target.value); if (Number.isFinite(v)) setBpm(v); }}
-              className="w-10 bg-transparent border-none outline-none text-[9px] font-mono text-zinc-100 tabular-nums"
-              title="Project tempo — defines the snap grid (40-240)"
-            />
+            <EditorBpmField bpm={projectBpm} onChange={setBpm} />
+            {/* The project tuning sits with the tempo: both are what every part is played against. */}
+            <TuningControl />
             <button
               type="button"
               onClick={() => {
                 const ids = selectedClipIds.length > 0 ? selectedClipIds : selectedClipId ? [selectedClipId] : [];
                 if (ids.length === 0) return;
                 if (ids.length === 1) {
-                  void beatMatchClips(ids, projectBpm);
+                  void beatMatchClips(ids, projectBpm, true);
                   return;
                 }
                 // The first selected clip is the master, the way a deck's SYNC follows the other deck.
                 const anchor = clips.find((c) => c.id === ids[0]);
                 const anchorBpm = anchor ? clipKnownBpm(anchor) : null;
-                void beatMatchClips(anchorBpm !== null ? ids.slice(1) : ids, anchorBpm ?? projectBpm);
+                void beatMatchClips(anchorBpm !== null ? ids.slice(1) : ids, anchorBpm ?? projectBpm, anchorBpm === null);
               }}
               disabled={timePitchBusy || (selectedClipIds.length === 0 && !selectedClipId)}
               aria-label="Beat match the selected clips"
@@ -6204,7 +6529,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
             <button
               onClick={tapTempo}
               aria-label="Tap tempo"
-              className="px-1 py-0.5 rounded text-[8px] font-mono uppercase tracking-wider text-zinc-500 hover:text-purple-300 hover:bg-white/5"
+              className="px-1 py-0.5 rounded text-xs font-bold uppercase tracking-wider text-zinc-400 hover:text-purple-300 hover:bg-white/5"
               title="Tap tempo — tap in time to set the BPM"
             >
               tap
@@ -6216,19 +6541,19 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
               name="editor-snap-division"
               value={snap}
               onChange={(e) => setSnap(e.target.value as SnapDivision)}
-              className="bg-transparent border-none outline-none text-[9px] font-mono uppercase text-zinc-100 cursor-pointer"
+              className="bg-transparent border-none outline-none text-xs font-bold text-zinc-100 cursor-pointer"
               style={{ colorScheme: 'dark' }}
               title="Snap divisions are relative to the editor BPM"
             >
               {SNAP_DIVISIONS.map((d) => (
                 <option key={d} value={d}>
-                  {d === 'off' ? 'Snap off' : d === '1/1' ? 'Bar' : d}
+                  {snapDivisionLabel(d)}
                 </option>
               ))}
             </select>
           </div>
 
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-0.5 bg-black/40 p-0.5 rounded border border-white/5">
             <button
               type="button"
               onClick={() => zoomStepBy('out')}
@@ -6238,7 +6563,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
             >
               <ZoomOut className="w-3 h-3" />
             </button>
-            <span className="text-[9px] font-mono text-zinc-400 w-14 text-center">{zoom.toFixed(2)}px/s</span>
+            <span className="text-xs font-bold tabular-nums text-zinc-400 min-w-20 text-center">{zoom.toFixed(2)}px/s</span>
             <button
               type="button"
               onClick={() => zoomStepBy('in')}
@@ -6257,76 +6582,14 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
             >
               <Maximize2 className="w-3 h-3" />
             </button>
-            <button
-              type="button"
-              onClick={zoomToSelection}
-              disabled={!timeSelection}
-              aria-label="Zoom to selection"
-              className="p-1 hover:bg-white/5 rounded text-zinc-500 disabled:opacity-30 disabled:pointer-events-none"
-              title={timeSelection ? 'Zoom to selection — fit the time range' : 'Zoom to selection — drag on the ruler to make a time range first'}
-            >
-              <ScanSearch className="w-3 h-3" />
-            </button>
-            <button
-              type="button"
-              onClick={zoomToSelectedClips}
-              disabled={!selectedClipsSpan}
-              aria-label="Zoom to selected clips"
-              className="p-1 hover:bg-white/5 rounded text-zinc-500 disabled:opacity-30 disabled:pointer-events-none"
-              title={selectedClipsSpan ? 'Zoom to selected clips' : 'Zoom to selected clips — select a clip first'}
-            >
-              <BoxSelect className="w-3 h-3" />
-            </button>
-            <button
-              onClick={() => setShowShortcuts(true)}
-              aria-label="Keyboard shortcuts"
-              aria-haspopup="dialog"
-              aria-expanded={showShortcuts}
-              className="p-1 hover:bg-white/5 rounded text-zinc-500"
-              title="Keyboard shortcuts (?)"
-            >
-              <Keyboard className="w-3 h-3" />
-            </button>
-            {/* Timeline preferences (wheel profile, zoom speeds, click profile,
-                grid). The panel closes itself on an outside mousedown, which
-                includes this button: open only if it was closed when the
-                press began, so the same click does not re-open it. */}
-            <button
-              type="button"
-              onPointerDown={() => { prefsOpenAtPressRef.current = prefsAnchor !== null; }}
-              onClick={(e) => {
-                const wasOpen = prefsOpenAtPressRef.current ?? prefsAnchor !== null;
-                prefsOpenAtPressRef.current = null;
-                setPrefsAnchor(wasOpen ? null : underKey(e.currentTarget));
-              }}
-              aria-label="Timeline preferences"
-              aria-haspopup="dialog"
-              aria-expanded={prefsAnchor !== null}
-              className={`p-1 rounded ${prefsAnchor ? 'bg-purple-600/20 text-purple-300' : 'hover:bg-white/5 text-zinc-500'}`}
-              title="Timeline preferences — wheel, zoom speed, clicks, grid"
-            >
-              <Settings2 className="w-3 h-3" />
-            </button>
+            {/* The waveform colour mode for every clip (and every waveform in
+                the app); a button inside each clip covered its trim handle
+                and fade grip. */}
+            <WaveformModeToggle variant="toolbar" />
+            {/* Zoom-to-selection, zoom-to-clips, keyboard shortcuts, lane
+                height and timeline preferences moved into the VIEW menu so the
+                toolbar is one row; the prefs panel it opens stays mounted here. */}
             <TimelinePrefsPanel anchor={prefsAnchor} onClose={closePrefs} />
-          </div>
-
-          {/* Vertical zoom — lane height. A native range needs a real label; it is
-              visually hidden so the toolbar stays icon-dense. */}
-          <div className="flex items-center gap-1.5 px-2 py-0.5 bg-black/40 border border-white/5 rounded">
-            <Rows3 className="w-3 h-3 text-zinc-500" />
-            <label htmlFor="editor-track-height" className="sr-only">Track lane height</label>
-            <input
-              id="editor-track-height"
-              name="editor-track-height"
-              type="range"
-              min={TRACK_HEIGHT_MIN}
-              max={TRACK_HEIGHT_MAX}
-              step={4}
-              value={trackH}
-              onChange={(e) => setTrackHeight(Number(e.target.value))}
-              className="w-16 accent-purple-400 cursor-pointer"
-              title="Track height — vertical zoom for the timeline lanes"
-            />
           </div>
 
           <div className="h-4 w-px bg-white/10" />
@@ -6334,7 +6597,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
           <button
             disabled={selectedClipCount === 0}
             onClick={deleteSelectedClips}
-            className="p-1.5 hover:bg-red-500/20 rounded text-zinc-400 hover:text-red-400 disabled:opacity-30 disabled:pointer-events-none"
+            className="p-1 px-1.5 hover:bg-red-500/20 rounded text-zinc-400 hover:text-red-400 disabled:opacity-30 disabled:pointer-events-none"
             title="Delete selected clip(s) (Del)"
           >
             <Trash2 className="w-3.5 h-3.5" />
@@ -6349,7 +6612,8 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
             }}
             aria-pressed={showMasterFx}
             aria-label="Master FX"
-            className={`flex items-center gap-1.5 p-1 px-2 rounded border transition-colors font-display text-xs font-bold uppercase tracking-wider
+            data-fx-opener=""
+            className={`flex items-center gap-1.5 p-1 px-1.5 rounded border transition-colors font-display text-xs font-bold uppercase tracking-wider
               ${showMasterFx || masterFxChain.length + masterVstChain.length > 0 ? 'bg-purple-600/20 border-purple-500/40 text-purple-300' : 'border-white/5 text-zinc-500 hover:text-white hover:bg-white/5'}`}
             title="Master FX — built-in effects, VST3s and control surfaces in one chain; click an entry to open its control window"
           >
@@ -6368,11 +6632,30 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
             aria-haspopup="menu"
             aria-expanded={!!toolsMenu}
             aria-label="Generative tools"
-            title="Generative tools — Magenta RT2, Metamorph"
-            className={`flex items-center gap-1.5 p-1 px-2 rounded border transition-colors font-display text-xs font-bold uppercase tracking-wider
+            title="Tools — Magenta RT2, Metamorph"
+            className={`flex items-center p-1 px-1.5 rounded border transition-colors
               ${magentaTool || showMetamorph ? 'bg-cyan-600/20 border-cyan-500/40 text-cyan-300' : 'border-white/5 text-zinc-500 hover:text-white hover:bg-white/5'}`}
           >
-            <Wand2 className="w-3 h-3" /> TOOLS <ChevronDown className="w-2.5 h-2.5" />
+            <Wrench className="w-3.5 h-3.5" />
+          </button>
+
+          {/* View options — zoom to selection or clips, lane height, keyboard
+              shortcuts and timeline preferences, nested so the bar stays one
+              row from play to MIXDOWN. */}
+          <button
+            type="button"
+            onClick={(e) => {
+              const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+              setViewMenu((cur) => (cur ? null : { x: rect.left, y: rect.bottom + 4 }));
+            }}
+            aria-haspopup="menu"
+            aria-expanded={!!viewMenu}
+            aria-label="View options"
+            title="View — zoom to selection or clips, lane height, keyboard shortcuts, timeline preferences"
+            className={`flex items-center p-1 px-1.5 rounded border transition-colors
+              ${viewMenu ? 'bg-purple-600/20 border-purple-500/40 text-purple-300' : 'border-white/5 text-zinc-500 hover:text-white hover:bg-white/5'}`}
+          >
+            <Eye className="w-3.5 h-3.5" />
           </button>
 
           {/* Mode cluster, grouped like the tool/undo clusters: the record-mode
@@ -6420,7 +6703,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
               aria-pressed={automationEdit}
               aria-label="Edit automation lanes"
               title="AUTO — edit automation: draw, drag, and delete breakpoints on the selected lane"
-              className={`p-1 px-2 rounded transition-colors ${automationEdit ? 'bg-amber-600/30 text-amber-300' : 'text-zinc-500 hover:text-white hover:bg-white/5'}`}
+              className={`p-1 px-1.5 rounded transition-colors ${automationEdit ? 'bg-amber-600/30 text-amber-300' : 'text-zinc-500 hover:text-white hover:bg-white/5'}`}
             >
               <Spline className="w-3 h-3" />
             </button>
@@ -6430,7 +6713,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
               aria-pressed={loopEnabled}
               aria-label="Loop region"
               title="LOOP — shift-drag the ruler to set the region, click to toggle, right-click to clear"
-              className={`p-1 px-2 rounded transition-colors ${loopEnabled ? 'bg-amber-600/30 text-amber-300' : 'text-zinc-500 hover:text-white hover:bg-white/5'}`}
+              className={`p-1 px-1.5 rounded transition-colors ${loopEnabled ? 'bg-amber-600/30 text-amber-300' : 'text-zinc-500 hover:text-white hover:bg-white/5'}`}
             >
               <Repeat className="w-3 h-3" />
             </button>
@@ -6438,70 +6721,73 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
               onClick={() => addMarker(useEditorStore.getState().playheadSec)}
               aria-label="Add marker at playhead"
               title="MARK — add a marker at the playhead (double-click a flag to rename, Alt-click to delete)"
-              className="p-1 px-2 rounded transition-colors text-zinc-500 hover:text-white hover:bg-white/5"
+              className="p-1 px-1.5 rounded transition-colors text-zinc-500 hover:text-white hover:bg-white/5"
             >
               <Flag className="w-3 h-3" />
             </button>
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
-          <span className="text-[9px] font-mono text-zinc-500 tabular-nums">
+        <div className="flex items-center gap-3 ml-auto shrink-0">
+          <span className="text-xs font-bold text-zinc-500 tabular-nums">
             <span ref={headerTcRef}>{formatTimecode(playheadSec)}</span> / {formatTimecode(totalDuration)}
           </span>
-          <label htmlFor="editor-mixdown-name" className="sr-only">Mixdown filename</label>
-          <input
-            id="editor-mixdown-name"
-            name="editor-mixdown-name"
-            type="text"
-            value={mixdownName}
-            onChange={(e) => setMixdownName(e.target.value)}
-            placeholder="mixdown name…"
-            className="bg-black/40 border border-white/10 rounded px-2 py-0.5 text-[9px] font-mono text-zinc-300 placeholder:text-zinc-600 outline-none focus:border-purple-500/50 transition-colors w-28"
-            title="Optional filename for the committed mixdown"
-          />
-          {/* What the queue is doing right now: the active job, its progress
-              when it has any, how many are waiting behind it, and the one
-              cancel that can honestly be offered. */}
+          {/* What the render queue is doing right now: the active job, its
+              progress, how many wait behind it, and the one cancel that can
+              honestly be offered. */}
           <RenderJobsPill />
-          <button
-            type="button"
-            onClick={() => setExportDialogOpen(true)}
-            aria-haspopup="dialog"
-            aria-expanded={exportDialogOpen}
-            className="p-1 px-1.5 rounded text-zinc-500 hover:text-white hover:bg-white/5"
-            aria-label="Export options"
-            title="Export options — format, bit depth, range, stems or a clip selection"
-          >
-            <Ellipsis className="w-3 h-3" />
-          </button>
-          <button
-            onClick={commitEdit}
-            // Reads `isBusy('mixdown')`, so a MASTER VST FREEZE deliberately does
-            // not light it: the freeze is its own `freeze` job now, not the
-            // `commitEdit({ silent: true })` it used to borrow, and lighting
-            // COMMITTING for a render that writes no mixdown was always a lie.
-            // Pressing this during a freeze queues a real mixdown behind it.
-            // NOT disabled while one is committing any more: a second press
-            // queues a second mixdown behind the first (and the pill offers to
-            // cancel it) instead of being swallowed. Only an empty timeline has
-            // nothing to render.
-            disabled={clips.length === 0}
-            className="btn-primary py-1! px-2! text-[9px] flex items-center gap-1.5 disabled:opacity-40"
-            title={isCommitting
-              ? 'A mixdown is already rendering — pressing this queues another behind it'
-              : 'Render all clips to a single audio file and save it to the library'}
-          >
-            {isCommitting ? <Upload className="w-3 h-3 animate-pulse" /> : <Save className="w-3 h-3" />}
-            {isCommitting ? 'MIXING DOWN…' : 'MIXDOWN'}
-          </button>
+          {/* Name, options and render in one chip: the field names the file,
+              the ⋯ opens the export options, the button renders it. "Mixdown"
+              is said once, on the button, and the button is a neutral chip like
+              the rest of the bar rather than the primary purple. */}
+          <div className="flex items-center rounded border border-white/10 bg-black/40 overflow-hidden">
+            <label htmlFor="editor-mixdown-name" className="sr-only">Mixdown filename</label>
+            <input
+              id="editor-mixdown-name"
+              name="editor-mixdown-name"
+              type="text"
+              value={mixdownName}
+              onChange={(e) => setMixdownName(e.target.value)}
+              placeholder="name…"
+              className="w-24 bg-transparent px-2 py-1 text-xs font-bold text-zinc-300 placeholder:text-zinc-600 outline-none focus:bg-white/5 transition-colors"
+              title="Optional filename for the mixdown"
+            />
+            <button
+              type="button"
+              onClick={() => setExportDialogOpen('mix')}
+              aria-haspopup="dialog"
+              aria-expanded={exportDialogOpen !== null}
+              className="self-stretch border-l border-white/10 px-1.5 text-zinc-400 hover:text-white hover:bg-white/5"
+              aria-label="Export options"
+              title="Export options — format, bit depth, range, stems or a clip selection"
+            >
+              <Ellipsis className="w-3 h-3" />
+            </button>
+            <button
+              onClick={commitEdit}
+              // A MASTER VST FREEZE does not light this: it is its own `freeze` job.
+              // NOT disabled while one is committing: a second press queues a
+              // second mixdown behind the first (the pill offers to cancel it)
+              // instead of being swallowed. Only an empty timeline has nothing
+              // to render.
+              disabled={clips.length === 0}
+              className="flex items-center gap-1.5 self-stretch border-l border-white/10 bg-white/10 px-3 py-1 text-xs font-bold text-zinc-100 hover:bg-white/20 disabled:opacity-40 disabled:pointer-events-none"
+              title={isCommitting
+                ? 'A mixdown is already rendering — pressing this queues another behind it'
+                : 'Render all clips to a single audio file and save it to the library'}
+            >
+              {isCommitting ? <Upload className="w-3 h-3 animate-pulse" /> : <Save className="w-3 h-3" />}
+              {isCommitting ? 'Mixing…' : 'Mixdown'}
+            </button>
+          </div>
         </div>
       </div>
 
-      {exportDialogOpen && (
+      {exportDialogOpen !== null && (
         <ExportDialog
-          onClose={() => setExportDialogOpen(false)}
+          onClose={() => setExportDialogOpen(null)}
           onExport={runExportPlan}
+          openOn={exportDialogOpen}
           projectEndSec={totalDuration}
           selectionSec={timeSelection}
           tracks={tracks.map((t) => ({ id: t.id, name: t.name }))}
@@ -6526,7 +6812,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
           className="fixed z-50 flex items-start gap-3 max-w-[calc(100%-2rem)]"
         >
           {showMasterFx && (
-            <section aria-label="Master FX" className="w-90 max-h-[70vh] overflow-y-auto hardware-card bg-black/90 border border-purple-500/30 rounded-lg shadow-2xl shadow-purple-900/40 p-3 flex flex-col gap-2">
+            <section aria-label="Master FX" data-fx-popup="" className="w-90 max-h-[70vh] overflow-y-auto hardware-card bg-black/90 border border-purple-500/30 rounded-lg shadow-2xl shadow-purple-900/40 p-3 flex flex-col gap-2">
               <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2">
                 <span className="font-display text-xs font-bold uppercase tracking-wider text-purple-300">Master FX</span>
                 <button
@@ -6622,14 +6908,14 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
           >
             <div className="flex items-center gap-2 border-b border-white/10 px-3 py-2 shrink-0">
               <Music className="w-3.5 h-3.5 text-cyan-300" />
-              <span className="text-[10px] font-mono uppercase tracking-wider text-cyan-300">Magenta RT2</span>
+              <span className="font-display text-xs font-bold uppercase tracking-wider text-cyan-300">Magenta RT2</span>
               <div className="flex items-center gap-1 ml-2">
                 {MAGENTA_TOOLS.map((t) => (
                   <button
                     key={t.id}
                     onClick={() => setMagentaToolId(t.id)}
                     title={t.desc}
-                    className={`px-2 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider border transition-colors ${magentaTool.id === t.id ? 'bg-cyan-600/20 border-cyan-500/40 text-cyan-200' : 'border-white/8 text-zinc-500 hover:text-zinc-200 hover:bg-white/5'}`}
+                    className={`px-2 py-0.5 rounded text-xs font-bold uppercase tracking-wider border transition-colors ${magentaTool.id === t.id ? 'bg-cyan-600/20 border-cyan-500/40 text-cyan-200' : 'border-white/8 text-zinc-500 hover:text-zinc-200 hover:bg-white/5'}`}
                   >
                     {t.name}
                   </button>
@@ -6650,6 +6936,46 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
         </div>
       )}
 
+      {/* The arrangement's meter map and tempo map (the ruler's flags and the
+          Meter · Tempo button open it). Portaled like the FX rack. */}
+      {timeMapPanel && (
+        <PopoverPortal
+          x={timeMapPanel.x}
+          y={timeMapPanel.y}
+          anchorClassName="left-4 top-28"
+          maxHeight="80vh"
+          innerRef={timeMapPanelRef}
+          className="fixed z-50 w-160 max-w-[95vw] overflow-y-auto hardware-card bg-black/90 border border-purple-500/30 rounded-lg shadow-2xl shadow-purple-900/40 p-3"
+        >
+          <div id={timeMapPanelId} role="dialog" aria-labelledby={`${timeMapPanelId}-h`}>
+            <EditTimeMapPanel headingId={`${timeMapPanelId}-h`} focus={timeMapPanel.focus} onClose={closeTimeMapPanel} onSeek={seekEditorTo} />
+          </div>
+        </PopoverPortal>
+      )}
+
+      {/* "Empty MIDI part…" from the Add-to-track menus: an empty part with an
+          instrument, in the arrangement's meter and tempo from its bar. */}
+      {newPart && (
+        <PopoverPortal
+          x={newPart.x}
+          y={newPart.y}
+          anchorClassName="left-4 top-28"
+          maxHeight="80vh"
+          innerRef={newPartRef}
+          className="fixed z-50 w-104 max-w-[95vw] overflow-y-auto hardware-card bg-black/90 border border-purple-500/30 rounded-lg shadow-2xl shadow-purple-900/40 p-3"
+        >
+          <div id={newPartId} role="dialog" aria-labelledby={`${newPartId}-h`}>
+            <NewMidiPartDialog
+              headingId={`${newPartId}-h`}
+              trackId={newPart.trackId}
+              atSec={newPart.atSec}
+              onClose={() => { setNewPart(null); returnFocusToTimeline(); }}
+              onCreated={(clipId) => selectClipSingle(clipId)}
+            />
+          </div>
+        </PopoverPortal>
+      )}
+
       {/* Per-track FX rack (floating popover, portaled to body so it opens AT
           the click even under the .dense-layout CSS zoom) */}
       {fxPanel && (() => {
@@ -6661,6 +6987,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
             y={fxPanel.y}
             anchorClassName="right-4 top-28"
             maxHeight="70vh"
+            fxPopup
             className="fixed z-50 w-90 overflow-y-auto hardware-card bg-black/90 border border-purple-500/30 rounded-lg shadow-2xl shadow-purple-900/40 p-3 flex flex-col gap-2"
           >
             {/* Title and add controls stay put; the rows between them scroll. */}
@@ -6703,6 +7030,15 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
         items={[
           {
             type: 'item',
+            label: 'Inpaint region',
+            icon: <Paintbrush className="w-3 h-3" />,
+            hint: inpaintSelection ? 'Ctrl+P' : 'select a region first',
+            disabled: !inpaintSelection,
+            onSelect: openInpaintPanel,
+          },
+          { type: 'separator' },
+          {
+            type: 'item',
             label: 'Magenta RT2',
             icon: <Music className="w-3 h-3" />,
             hint: 'Collider · Jam · MRT2',
@@ -6719,6 +7055,63 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
               if (toolsMenu) setToolbarPanelAt(toolsMenu);
               setShowMetamorph((v) => !v);
             },
+          },
+        ]}
+      />
+
+      {/* VIEW dropdown — zoom, lane height, keyboard shortcuts and timeline
+          preferences, nested off the toolbar (shared ContextMenu primitive). */}
+      <ContextMenu
+        position={viewMenu}
+        onClose={() => setViewMenu(null)}
+        title="View"
+        items={[
+          { type: 'header', label: 'Zoom' },
+          {
+            type: 'item',
+            label: 'Zoom to selection',
+            icon: <ScanSearch className="w-3 h-3" />,
+            hint: timeSelection ? undefined : 'no range',
+            disabled: !timeSelection,
+            onSelect: zoomToSelection,
+          },
+          {
+            type: 'item',
+            label: 'Zoom to selected clips',
+            icon: <BoxSelect className="w-3 h-3" />,
+            hint: selectedClipsSpan ? undefined : 'no clips',
+            disabled: !selectedClipsSpan,
+            onSelect: zoomToSelectedClips,
+          },
+          { type: 'separator' },
+          { type: 'header', label: 'Lane height' },
+          {
+            type: 'item',
+            label: 'Taller lanes',
+            icon: <Rows3 className="w-3 h-3" />,
+            disabled: trackH >= TRACK_HEIGHT_MAX,
+            onSelect: () => setTrackHeight(Math.min(TRACK_HEIGHT_MAX, trackH + 8)),
+          },
+          {
+            type: 'item',
+            label: 'Shorter lanes',
+            icon: <Rows3 className="w-3 h-3" />,
+            disabled: trackH <= TRACK_HEIGHT_MIN,
+            onSelect: () => setTrackHeight(Math.max(TRACK_HEIGHT_MIN, trackH - 8)),
+          },
+          { type: 'separator' },
+          {
+            type: 'item',
+            label: 'Keyboard shortcuts',
+            icon: <Keyboard className="w-3 h-3" />,
+            hint: '?',
+            onSelect: () => setShowShortcuts(true),
+          },
+          {
+            type: 'item',
+            label: 'Timeline preferences…',
+            icon: <Settings2 className="w-3 h-3" />,
+            onSelect: () => { if (viewMenu) setPrefsAnchor(viewMenu); },
           },
         ]}
       />
@@ -6747,7 +7140,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
           {!stemsJob.phase.startsWith('failed') && (
             <Loader2 className="w-3.5 h-3.5 animate-spin text-purple-300" />
           )}
-          <span className="text-[10px] font-mono text-zinc-200">
+          <span className="text-xs font-bold tabular-nums text-zinc-200">
             {stemsJob.phase.startsWith('failed')
               ? `Stem separation ${stemsJob.phase}`
               : `Separating stems — ${stemsJob.phase} ${stemsJob.pct}%`}
@@ -6755,7 +7148,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
           {stemsJob.entryId && !stemsJob.phase.startsWith('failed') && (
             <button
               onClick={abortStemsJob}
-              className="px-2 py-0.5 rounded border border-red-500/40 bg-red-500/10 text-red-200 text-[9px] font-black uppercase tracking-widest hover:bg-red-500/20"
+              className="px-2 py-0.5 rounded border border-red-500/40 bg-red-500/10 text-red-200 text-xs font-black uppercase tracking-widest hover:bg-red-500/20"
             >
               Abort
             </button>
@@ -6774,7 +7167,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
           maxHeight="70vh"
           className="fixed z-50 w-72 hardware-card bg-black/90 border border-amber-500/30 rounded-lg shadow-2xl shadow-amber-900/30 p-3 flex flex-col gap-2">
           <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2">
-            <span className="text-[10px] font-mono uppercase tracking-wider text-amber-300">Automation Lanes</span>
+            <span className="font-display text-xs font-bold uppercase tracking-wider text-amber-300">Automation Lanes</span>
             <button
               onClick={() => setAutomationEdit(false)}
               aria-label="Close automation editor"
@@ -6801,7 +7194,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
               onChange={(e) => setAddLaneKey(e.target.value)}
               disabled={addLaneOptions.length === 0}
               title="Add an automation lane for a parameter you have not ridden yet"
-              className="flex-1 min-w-0 bg-black/40 text-zinc-300 border border-white/10 rounded px-1.5 py-1 text-[9px] font-mono focus:outline-hidden focus:ring-1 focus:ring-amber-500/60 disabled:opacity-40"
+              className="flex-1 min-w-0 bg-black/40 text-zinc-300 border border-white/10 rounded px-1.5 py-1 text-xs font-bold focus:outline-hidden focus:ring-1 focus:ring-amber-500/60 disabled:opacity-40"
             >
               <option value="">{addLaneOptions.length === 0 ? 'No parameters left to automate' : 'Choose a parameter…'}</option>
               {addLaneOptions.map((o) => (
@@ -6824,8 +7217,14 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
               <Plus className="w-3.5 h-3.5" />
             </button>
           </div>
+          {/* A VST3 insert's own parameters, on a track, a bus or the master:
+              the insert first, then one of the parameters its host lists. */}
+          <VstAutomationPicker
+            lanes={automationLanes}
+            onAdd={(target) => setActiveLaneId(addAutomationLane(target))}
+          />
           {automationLanes.length === 0 ? (
-            <span className="text-[9px] font-mono text-zinc-600 leading-relaxed">
+            <span className="text-xs font-bold tabular-nums text-zinc-600 leading-relaxed">
               No lanes yet. Pick a parameter above, or turn on WRITE and ride a fader or FX control while playing to record one.
             </span>
           ) : (
@@ -6848,7 +7247,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
                     />
                     <button
                       onClick={() => setActiveLaneId(lane.id)}
-                      className={`flex-1 text-left text-[9px] font-mono truncate ${active ? 'text-amber-100' : 'text-zinc-300 hover:text-white'}`}
+                      className={`flex-1 text-left text-xs font-bold tabular-nums truncate ${active ? 'text-amber-100' : 'text-zinc-300 hover:text-white'}`}
                       title="Select this lane to edit its breakpoints"
                     >
                       {laneLabel(lane)} <span className="text-zinc-600">({lane.points.length})</span>
@@ -6857,7 +7256,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
                       onClick={() => clearAutomationLane(lane.id)}
                       aria-label={`Clear ${laneLabel(lane)}`}
                       title="Clear all breakpoints in this lane"
-                      className="px-1 py-0.5 rounded text-[8px] font-mono text-zinc-500 hover:text-amber-300 hover:bg-white/5 shrink-0"
+                      className="px-1 py-0.5 rounded text-xs font-bold tabular-nums text-zinc-500 hover:text-amber-300 hover:bg-white/5 shrink-0"
                     >
                       CLR
                     </button>
@@ -6875,7 +7274,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
             </div>
           )}
           {activeLaneId && (
-            <p className="text-[8px] font-mono text-zinc-500 leading-relaxed border-t border-white/5 pt-2">
+            <p className="text-xs font-bold tabular-nums text-zinc-500 leading-relaxed border-t border-white/5 pt-2">
               Editing the highlighted lane: click the curve to add a point, drag a point to move it, Alt-click or right-click a point to delete it.
             </p>
           )}
@@ -6895,7 +7294,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
             className="fixed z-50 w-66 hardware-card bg-black/90 border border-purple-500/30 rounded-lg shadow-2xl shadow-purple-900/40 p-3 flex flex-col gap-2"
           >
             <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2">
-              <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-400 truncate">
+              <span className="font-display text-xs font-bold uppercase tracking-wider text-zinc-400 truncate">
                 Clip instrument — <span style={{ color: clip.color }}>{clip.label}</span>
               </span>
               <button
@@ -6925,7 +7324,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
             className="fixed z-50 w-72 hardware-card bg-black/90 border border-purple-500/30 rounded-lg shadow-2xl shadow-purple-900/40 p-3 flex flex-col gap-2"
           >
             <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2">
-              <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-400 truncate">
+              <span className="font-display text-xs font-bold uppercase tracking-wider text-zinc-400 truncate">
                 Time / Pitch — <span style={{ color: clip.color }}>{clip.label}</span>
               </span>
               <button
@@ -6960,7 +7359,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
             className="hardware-card bg-[#0c0a12] border border-purple-500/30 rounded-lg shadow-2xl shadow-purple-900/40 p-4 max-w-2xl w-full max-h-full overflow-y-auto"
           >
             <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2 mb-3">
-              <h2 id="editor-shortcuts-title" className="text-[10px] font-mono uppercase tracking-widest text-zinc-300">
+              <h2 id="editor-shortcuts-title" className="font-display text-xs font-bold uppercase tracking-widest text-zinc-300">
                 Edit — keyboard shortcuts
               </h2>
               <button
@@ -6975,11 +7374,11 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4">
               {EDIT_SHORTCUTS.map((section) => (
                 <div key={section.group} className="flex flex-col gap-1">
-                  <span className="text-[9px] font-mono uppercase tracking-widest text-purple-300/70">{section.group}</span>
+                  <span className="font-display text-xs font-bold uppercase tracking-widest text-purple-300/70">{section.group}</span>
                   {section.keys.map(([k, desc]) => (
                     <div key={k} className="flex items-baseline justify-between gap-3">
-                      <kbd className="text-[9px] font-mono text-zinc-200 bg-white/5 border border-white/10 rounded px-1.5 py-0.5 shrink-0">{k}</kbd>
-                      <span className="text-[9px] font-mono text-zinc-500 text-right">{desc}</span>
+                      <kbd className="text-xs font-bold tabular-nums text-zinc-200 bg-white/5 border border-white/10 rounded px-1.5 py-0.5 shrink-0">{k}</kbd>
+                      <span className="text-xs font-bold tabular-nums text-zinc-500 text-right">{desc}</span>
                     </div>
                   ))}
                 </div>
@@ -7001,7 +7400,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
             className="fixed z-50 w-72 hardware-card bg-black/90 border border-purple-500/30 rounded-lg shadow-2xl shadow-purple-900/40 p-3 flex flex-col gap-2"
           >
             <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2">
-              <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-400 truncate">
+              <span className="font-display text-xs font-bold uppercase tracking-wider text-zinc-400 truncate">
                 Clip gain — <span style={{ color: clip.color }}>{clip.label}</span>
               </span>
               <button
@@ -7051,7 +7450,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
                 setClipNamePanel(null);
               }}
             >
-              <label htmlFor="editor-clip-name" className="text-[10px] font-mono uppercase tracking-wider text-zinc-400">Clip name</label>
+              <label htmlFor="editor-clip-name" className="text-xs font-bold uppercase tracking-wider text-zinc-400">Clip name</label>
               <input
                 id="editor-clip-name"
                 name="clip-name"
@@ -7062,7 +7461,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
                 className="w-full rounded border border-white/10 bg-black/40 px-2 py-1 font-sans text-xs text-zinc-100 focus:border-purple-400/60 focus:outline-hidden"
               />
               <div className="flex items-center gap-2">
-                <label htmlFor="editor-clip-color" className="text-[10px] font-mono uppercase tracking-wider text-zinc-400">
+                <label htmlFor="editor-clip-color" className="text-xs font-bold uppercase tracking-wider text-zinc-400">
                   Colour{targets.length > 1 ? ` (${targets.length} clips)` : ''}
                 </label>
                 <input
@@ -7076,14 +7475,14 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
                 <button
                   type="button"
                   onClick={() => paint(trackColor)}
-                  className="rounded border border-white/10 px-2 py-1 font-display text-[10px] font-bold uppercase tracking-wider text-zinc-400 hover:bg-white/5 hover:text-white"
+                  className="rounded border border-white/10 px-2 py-1 font-display text-xs font-bold uppercase tracking-wider text-zinc-400 hover:bg-white/5 hover:text-white"
                   title="Use the track's colour again"
                 >
                   Track colour
                 </button>
                 <button
                   type="submit"
-                  className="ml-auto rounded border border-purple-500/40 bg-purple-500/15 px-2 py-1 font-display text-[10px] font-bold uppercase tracking-wider text-purple-200 hover:bg-purple-500/25"
+                  className="ml-auto rounded border border-purple-500/40 bg-purple-500/15 px-2 py-1 font-display text-xs font-bold uppercase tracking-wider text-purple-200 hover:bg-purple-500/25"
                 >
                   Done
                 </button>
@@ -7093,12 +7492,100 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
         );
       })()}
 
+      {/* "Use song tempo": what a song's rhythm analysis would make the
+          arrangement's tempo and meter, applied on a press as one undo step. */}
+      {songTempoRequest && (
+        <SongTempoDialog
+          key={`${songTempoRequest.entryId}:${songTempoRequest.clipId ?? ''}`}
+          request={songTempoRequest}
+          onClose={() => useEditorStore.getState().dismissSongTempoRequest()}
+        />
+      )}
+
+      {/* A clip from the roll or a MIDI file whose tempo or meter differs from
+          the arrangement's: offered once, adopted or kept with one press. */}
+      {timeMapOffer && (
+        <div
+          role="region"
+          aria-label="Clip tempo and meter offer"
+          className="shrink-0 flex flex-wrap items-center gap-2 border-b border-purple-500/30 bg-purple-500/10 px-3 py-1.5"
+        >
+          <span className="text-xs font-bold text-purple-100">
+            {`"${timeMapOffer.label}" is in ${timeMapOffer.summary}. Use its tempo and meter for the arrangement from ${formatTimecode(timeMapOffer.anchorSec)}?`}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              const res = useEditorStore.getState().adoptClipTimeMaps(timeMapOffer.clipId);
+              if (!res.ok) logError('editor', `Could not take the clip's tempo and meter: ${res.error}`);
+            }}
+            className="rounded border border-purple-400/50 bg-purple-500/25 px-2 py-0.5 text-xs font-bold uppercase tracking-wider text-purple-100 hover:bg-purple-500/40"
+          >
+            Use its tempo and meter
+          </button>
+          <button
+            type="button"
+            onClick={() => useEditorStore.getState().dismissTimeMapOffer()}
+            className="rounded border border-white/15 px-2 py-0.5 text-xs font-bold uppercase tracking-wider text-zinc-300 hover:bg-white/10"
+          >
+            Keep the arrangement's
+          </button>
+        </div>
+      )}
+
+      {/* The MIDI render queue (state/midiRenderQueue): which clip is rendering
+          and how many wait. Mounted always, so the status is announced. */}
+      <div
+        role="status"
+        aria-live="polite"
+        aria-label="MIDI render queue"
+        className={midiQueue.running ? 'shrink-0 flex flex-wrap items-center gap-2 border-b border-sky-500/30 bg-sky-500/10 px-3 py-1' : 'sr-only'}
+      >
+        {midiQueue.running && (
+          <>
+            <span aria-hidden="true" className="w-2 h-2 rounded-full bg-sky-400 animate-pulse" />
+            <span className="text-xs font-bold text-sky-100">
+              {midiRenderStatusText(midiQueue.running, midiQueue.waiting.length)}
+            </span>
+          </>
+        )}
+      </div>
+      {midiQueue.lastError && !midiQueue.running && (
+        <div role="alert" className="shrink-0 flex flex-wrap items-center gap-2 border-b border-red-500/30 bg-red-500/10 px-3 py-1">
+          <span aria-hidden="true" className="w-2 h-2 rounded-full bg-red-400" />
+          <span className="text-xs font-bold text-red-100">{`MIDI render failed: ${midiQueue.lastError}`}</span>
+          <button
+            type="button"
+            onClick={() => useMidiRenderQueue.setState({ lastError: null })}
+            className="rounded border border-white/15 px-2 py-0.5 text-xs font-bold uppercase tracking-wider text-zinc-300 hover:bg-white/10"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Body: track headers + scrollable timeline */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Track headers (sticky, not scrolled) */}
         <div ref={trackHeaderColRef} className="shrink-0 bg-[#0c0a12] border-r border-[#1a1528] overflow-hidden flex flex-col" style={{ width: TRACK_HEADER_PX }}>
-          {/* Ruler row spacer */}
-          <div className="h-6 border-b border-white/5 bg-black/30 flex items-center justify-center text-[8px] font-mono text-zinc-700 uppercase">tracks</div>
+          {/* Ruler row spacer, as tall as the ruler. It holds the Meter and
+              tempo panel's button, level with the ruler's meter and tempo rows. */}
+          <div className="h-17 border-b border-white/5 bg-black/30 flex flex-col items-stretch justify-center gap-1 px-2">
+            <button
+              type="button"
+              onClick={(e) => (timeMapPanel ? closeTimeMapPanel() : openTimeMapPanel(e.currentTarget, null))}
+              aria-haspopup="dialog"
+              aria-expanded={timeMapPanel !== null}
+              aria-controls={timeMapPanel ? timeMapPanelId : undefined}
+              title="The arrangement's time signatures and tempo changes: add, edit and remove them, or take them from a MIDI clip"
+              className="rounded border border-purple-500/30 bg-purple-500/10 px-2 py-0.5 text-xs font-bold uppercase tracking-wider text-purple-200 hover:bg-purple-500/20"
+            >
+              Meter · Tempo
+            </button>
+            <span className="text-center text-xs font-bold text-zinc-500 tabular-nums" title="Bar 1's meter and the start tempo">
+              {`${arrangementMeterMap[0] ? `${arrangementMeterMap[0].meter.num}/${arrangementMeterMap[0].meter.den}` : '4/4'} · ${Math.round(projectBpm * 100) / 100} BPM`}
+            </span>
+          </div>
           {/* One live region for the whole column — the count-in belongs to the
               pass, not to a track. See CountInAnnouncement. */}
           <CountInAnnouncement />
@@ -7174,6 +7661,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
                       onClick={(e) => toggleFxRack(fxRackUnder(t.id, e.currentTarget))}
                       aria-label={`Track ${t.name} insert FX`}
                       aria-pressed={fxPanel?.trackId === t.id}
+                      data-fx-opener=""
                       title="Track insert FX rack"
                       // Rack open: a solid fill. Inserts on the lane with the rack
                       // closed: a light tint, so a lane restored with its effects by
@@ -7186,7 +7674,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
                             : 'bg-black/40 text-zinc-500 border-white/5 hover:text-white'
                       }`}
                     >F</button>
-                    {(t.frozenOriginal || (t.fxChain ?? []).some((e) => e.effect === 'vst3' && e.vst)) && (
+                    {(t.frozenOriginal || t.instrument?.vst || (t.fxChain ?? []).some((e) => e.effect === 'vst3' && e.vst)) && (
                       <TrackFreezeButton
                         trackId={t.id}
                         trackName={t.name}
@@ -7231,8 +7719,18 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
                     {t.pan > 0 ? `R${Math.round(t.pan * 100)}` : t.pan < 0 ? `L${Math.round(-t.pan * 100)}` : 'C'}
                   </span>
                 </div>
-                {clips.some((c) => c.trackId === t.id && isMidiClip(c)) && (
-                  <TrackInstrumentSelect track={t} />
+                {/* A MIDI track, or one a template gave an instrument before any clip is on it. */}
+                {(clips.some((c) => c.trackId === t.id && isMidiClip(c)) || t.instrumentProgram !== undefined || t.synthReverbSend !== undefined) && (
+                  <TrackInstrumentSelect track={t} status={liveMidiStatus.get(t.id)} />
+                )}
+                {!t.frozenOriginal && (clips.some((c) => c.trackId === t.id && isMidiClip(c)) || t.instrumentProgram !== undefined) && (
+                  <TrackVstInstrument
+                    track={t}
+                    plugins={vstPlugins}
+                    scanning={vstScanning}
+                    onRescan={() => void scanVst(true)}
+                    onOpenEditor={(entry) => openVstEditor(entry, (_entryId, raw) => setTrackInstrumentRawState(t.id, raw))}
+                  />
                 )}
               </div>
             ))}
@@ -7255,10 +7753,12 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
-            {/* Files the app saved or downloaded. A chosen one lands at the
-                playhead, on the selected track or a new one. Each list renders
-                nothing until it has a file. */}
+            {/* The track templates (a template adds its tracks after the last
+                one), then the files the app saved or downloaded: a chosen one
+                lands at the playhead, on the selected track or a new one. Each
+                file list renders nothing until it has a file. */}
             <div className="flex flex-col gap-1 p-1">
+              <TrackTemplatePicker idBase={`editor-${addInputUid}`} />
               <KnownFilesMenu
                 id={`editor-recent-audio-${addInputUid}`}
                 exts={AUDIO_ACCEPT.split(',')}
@@ -7288,7 +7788,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
           {/* Ruler — click to seek, drag to select a time range, shift-drag for
               the loop. Sticky so vertical scroll keeps it pinned. */}
           <div
-            className="h-6 border-b border-white/5 bg-black/80 backdrop-blur-sm sticky top-0 z-40 select-none cursor-col-resize"
+            className="h-17 border-b border-white/5 bg-black/80 backdrop-blur-sm sticky top-0 z-40 select-none cursor-col-resize"
             style={{ width: timelineWidthPx }}
             onMouseDown={onRulerMouseDown}
             onPointerDown={onRulerPointerDown}
@@ -7297,26 +7797,81 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
             onPointerUp={onRulerPointerUp}
             onPointerCancel={onRulerPointerCancel}
           >
-            {renderRuler.map((tick) => (
-              <div
-                key={tick.sec}
-                className="absolute top-0 bottom-0 flex items-center px-1 border-l border-white/5 pointer-events-none"
-                style={{ left: tick.sec * zoom }}
-              >
-                <span className={`text-[8px] font-mono ${tick.major ? 'text-zinc-500' : 'text-zinc-700'}`}>
-                  {formatTimecode(tick.sec).replace(/\.00$/, '')}
-                </span>
-              </div>
-            ))}
-            {/* Bar numbers (F05) at bar lines, once bars are >= 24 px apart. */}
-            {barLabels.map((b) => (
+            {/* Time row (bottom): timecodes in bold 12 px sans, once they are
+                RULER_TIME_LABEL_MIN_PX apart. A timecode the range readout
+                would cover keeps its tick line only. */}
+            {renderRuler.map((tick) => {
+              const text = formatTimecode(tick.sec).replace(/\.00$/, '');
+              return (
+                <div
+                  key={tick.sec}
+                  className="absolute top-12 bottom-0 px-1 border-l border-white/5 pointer-events-none"
+                  style={{ left: tick.sec * zoom }}
+                >
+                  {!(rangeReadoutSpan && timeLabelUnderReadout(tick, text, zoom, rangeReadoutSpan)) && (
+                    <span className={`block font-sans text-xs font-bold leading-none tabular-nums ${tick.major ? 'text-zinc-300' : 'text-zinc-500'}`}>
+                      {text}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+            {/* Bar row: bar numbers (F05) at bar lines of the arrangement's meter
+                map, once bars are RULER_BAR_LABEL_MIN_PX apart; a bar that starts
+                a new meter shows it as a button that opens the Meter and tempo
+                panel. */}
+            {barLabels.map((b) => (meterFlagBars.has(b.bar) ? null : (
               <div
                 key={`bar-${b.bar}`}
                 aria-hidden="true"
-                className="absolute top-0 h-2.5 border-l border-purple-300/40 pointer-events-none"
+                className="absolute top-4 h-4 border-l border-purple-300/40 pointer-events-none"
                 style={{ left: b.sec * zoom }}
               >
-                <span className="absolute top-0 left-0.5 text-[8px] font-mono leading-none text-purple-300/80">{b.bar}</span>
+                <span className="absolute top-0 left-0.5 font-sans text-xs font-bold leading-4 tabular-nums text-purple-300">{b.bar}</span>
+              </div>
+            )))}
+            {meterFlags.map((f) => (
+              <div
+                key={`meter-${f.bar}`}
+                data-ruler-control="1"
+                className="absolute top-4 h-4 z-30 border-l border-purple-300/70"
+                style={{ left: f.sec * zoom }}
+                onMouseDown={(e) => e.stopPropagation()}
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  onClick={(e) => openTimeMapPanel(e.currentTarget, { kind: 'meter', bar: f.bar })}
+                  aria-haspopup="dialog"
+                  aria-label={`Bar ${f.bar + 1}: ${f.label}. Edit the meter`}
+                  title={`Bar ${f.bar + 1} is in ${f.label}. Click to edit the meter map`}
+                  className="absolute top-0 left-0 h-4 whitespace-nowrap rounded-br bg-purple-500/25 px-1 text-xs font-bold leading-4 text-purple-100 hover:bg-purple-500/40 tabular-nums"
+                >
+                  {`${f.bar + 1} · ${f.label}`}
+                </button>
+              </div>
+            ))}
+            {/* Tempo row: every tempo change, ramp and fermata, as buttons that
+                open the Meter and tempo panel on their own row. */}
+            {tempoFlags.map((f) => (
+              <div
+                key={`tempo-${f.kind}-${f.beat}`}
+                data-ruler-control="1"
+                className="absolute top-8 h-4 z-30 border-l border-amber-300/70"
+                style={{ left: f.sec * zoom }}
+                onMouseDown={(e) => e.stopPropagation()}
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  onClick={(e) => openTimeMapPanel(e.currentTarget, { kind: 'tempo', beat: f.beat, eventKind: f.kind })}
+                  aria-haspopup="dialog"
+                  aria-label={`${f.label} at ${formatTimecode(f.sec)}. Edit the tempo map`}
+                  title={`${f.label} at ${formatTimecode(f.sec)}. Click to edit the tempo map`}
+                  className={`absolute top-0 left-0 h-4 whitespace-nowrap rounded-br px-1 text-xs font-bold leading-4 tabular-nums ${f.kind === 'fermata' ? 'bg-sky-500/20 text-sky-100 hover:bg-sky-500/35' : 'bg-amber-500/20 text-amber-100 hover:bg-amber-500/35'}`}
+                >
+                  {f.label}
+                </button>
               </div>
             ))}
             {/* Loop region (shift-drag the ruler to set; LOOP toggles it) */}
@@ -7327,15 +7882,17 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
               />
             )}
             {/* Time range on the ruler (F03): the stronger band, with its
-                start – end · duration readout. A picture of state: no pointer. */}
+                start – end · duration readout on an opaque pill in the time row
+                (the timecodes it would cover are hidden above). A picture of
+                state: no pointer. */}
             {timeSelection && (
               <div
                 aria-hidden="true"
                 className="absolute top-0 bottom-0 z-10 pointer-events-none bg-sky-400/30 border-x border-sky-300"
                 style={{ left: timeSelection.startSec * zoom, width: (timeSelection.endSec - timeSelection.startSec) * zoom }}
               >
-                <span className="absolute top-0.5 left-1 text-[8px] font-mono text-sky-100 leading-none whitespace-nowrap">
-                  {formatRangeReadout(timeSelection)}
+                <span className="absolute top-12 left-1 px-1 rounded-sm bg-sky-900 font-sans text-xs font-bold text-sky-100 leading-none whitespace-nowrap tabular-nums">
+                  {rangeReadout}
                 </span>
               </div>
             )}
@@ -7417,6 +7974,8 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
                 endSec={gridWindow.endSec}
                 zoom={zoom}
                 bpm={projectBpm}
+                tempoMap={arrangementTempoMap}
+                meterMap={arrangementMeterMap}
                 heightPx={lanesHeightPx}
                 style={gridStyle}
                 themeKey={editThemeId}
@@ -7475,14 +8034,17 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
               let bpmText: string | null = null;
               let keyText: string | null = null;
               if (clip.sourceKind === 'piano-roll') {
-                if (clip.sourceBpm) bpmText = String(Math.round(clip.sourceBpm));
-              } else if (clip.bpm) {
-                bpmText = String(Math.round(clip.bpm));
-                const d = clip.libraryEntryId ? djAnalysisById[clip.libraryEntryId]?.data : undefined;
-                if (d?.key) keyText = `${d.key}${(d.scale ?? '').toLowerCase().startsWith('min') ? 'm' : ''}`;
-              } else if (clip.libraryEntryId) {
-                const d = djAnalysisById[clip.libraryEntryId]?.data;
-                if (d?.bpm) bpmText = String(Math.round(d.bpm));
+                // A clip whose tempo changes reads as its slowest to fastest tempo.
+                const span = clip.sourceBpm ? tempoSpan(clip.sourceBpm, clip.sourceTempoMap) : null;
+                if (span) bpmText = span[0] === span[1] ? String(span[0]) : `${span[0]}-${span[1]}`;
+              } else {
+                // What SYNC reads (lib/beatMatchRun clipKnownBpm): a beat match's
+                // tempo, else the song's through the stretch its audio holds. The
+                // key is the song's: a stem's is the song it was separated from.
+                const known = clipKnownBpm(clip);
+                if (known) bpmText = String(Math.round(known));
+                const keyEntry = clip.songTime?.entryId ?? clip.libraryEntryId;
+                const d = keyEntry ? djAnalysisById[keyEntry]?.data : undefined;
                 if (d?.key) keyText = `${d.key}${(d.scale ?? '').toLowerCase().startsWith('min') ? 'm' : ''}`;
               }
               /* F09 — the header rides the VISIBLE part of the clip, so a long
@@ -7541,6 +8103,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
                               openFxRack(fxRackUnder(clip.trackId, e.currentTarget));
                             }}
                             aria-label={`Open track FX for clip ${clip.label}`}
+                            data-fx-opener=""
                             className="px-1 h-3.5 rounded-sm font-display text-xs font-bold leading-none flex items-center bg-black/40 text-zinc-300 border border-white/10 hover:text-purple-300 hover:border-purple-500/50"
                           >FX</button>
                           <button
@@ -7555,6 +8118,27 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
                             aria-pressed={!!clip.muted}
                             className={`px-1 h-3.5 rounded-sm font-display text-xs font-bold leading-none flex items-center ${clip.muted ? 'bg-red-500/20 text-red-400 border border-red-500/50' : 'bg-black/40 text-zinc-300 border border-white/10 hover:text-white'}`}
                           >M</button>
+                          {isMidi && (() => {
+                            // The clip's audio as a cache (lib/midiRender): a dot and one word.
+                            // `live` is how the clip plays when heard, so a muted
+                            // part reads as it will sound unmuted; the M key beside
+                            // it says it is muted, and the title does too.
+                            const info = midiRenderInfo.byId.get(clip.id);
+                            if (!info) return null;
+                            const queued = midiQueue.running?.clipId === clip.id || midiQueue.waiting.some((w) => w.clipId === clip.id);
+                            const word = queued ? 'Rendering' : info.state === 'none' ? (info.live ? 'Live' : 'Silent') : info.state === 'stale' ? 'Stale' : info.live ? 'Kept' : 'Audio';
+                            const dot = queued ? 'bg-sky-400' : info.state === 'none' ? (info.live ? 'bg-emerald-400' : 'bg-red-400') : info.state === 'stale' ? 'bg-amber-400' : 'bg-zinc-300';
+                            const said = queued ? 'Rendering its audio now' : midiRenderStateText(info.state, info.live, info.auto);
+                            return (
+                              <span
+                                className="flex items-center gap-1 text-xs font-bold text-zinc-300"
+                                title={clip.muted ? `Muted. When heard: ${said.charAt(0).toLowerCase()}${said.slice(1)}` : said}
+                              >
+                                <span aria-hidden="true" className={`w-1.5 h-1.5 rounded-full ${dot}`} />
+                                {word}
+                              </span>
+                            );
+                          })()}
                           {clipStretchRate(clip) !== 1 && (
                             <span
                               className="text-amber-300 tabular-nums"
@@ -7608,7 +8192,17 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
                       peaks. A muted clip's body is dimmed (the red M is the flag). */}
                   {isMidi ? (
                     <div className={clip.muted ? 'opacity-30' : ''}>
-                      <MidiClipNotes clip={clip} zoom={zoom} selected={selected} />
+                      <MidiClipNotes
+                        clip={clip}
+                        zoom={zoom}
+                        selected={selected}
+                        height={Math.max(8, height - 14)}
+                        // The part of the clip in the timeline's view (clip px); all of it before the first measurement.
+                        visibleFromPx={viewport.width > 0 ? viewport.scrollLeft - left : 0}
+                        visibleToPx={viewport.width > 0 ? viewport.scrollLeft + viewport.width - left : width}
+                        // The scroller clips the bodies, so its view (and margin) decides which tracks draw their notes.
+                        scrollRoot={scrollerEl}
+                      />
                     </div>
                   ) : (
                     <div className={`absolute inset-x-0 bottom-0 top-3.5 ${clip.muted ? 'opacity-30' : ''}`}>
@@ -7639,7 +8233,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
                         background: 'rgba(168, 85, 247, 0.18)',
                       }}
                     >
-                      <span className="absolute top-0.5 left-1 text-[8px] font-mono text-purple-300 pointer-events-none leading-none">
+                      <span className="absolute top-0.5 left-1 text-xs font-bold tabular-nums text-purple-300 pointer-events-none leading-none">
                         {(inpaintSelection.endSec - inpaintSelection.startSec).toFixed(2)}s
                       </span>
                     </div>
@@ -7731,13 +8325,19 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
                 amber), or editable when automation edit mode targets that lane. */}
             {automationLanes.map((lane) => {
               const tk = lane.target.kind;
-              if (tk !== 'trackVolume' && tk !== 'trackPan' && tk !== 'trackFx') return null;
+              if (tk !== 'trackVolume' && tk !== 'trackPan' && tk !== 'trackFx' && tk !== 'trackMidiCc') return null;
+              // Outside automation edit mode the volume line draws and edits a
+              // track's volume lane (TrackVolumeLines, below).
+              if (tk === 'trackVolume' && showVolumeLine && !automationEdit) return null;
               const editable = automationEdit && lane.id === activeLaneId;
               if (lane.points.length === 0 && !editable) return null;
               const trackIdx = tracks.findIndex((t) => t.id === lane.target.trackId);
               if (trackIdx < 0) return null;
               const vis = laneVisual(lane);
               if (!vis) return null;
+              // A volume lane is drawn in the band the volume line uses, so its
+              // curve sits at the same height in both modes.
+              const band = tk === 'trackVolume' ? volumeBand(trackH) : { top: 0, height: trackH };
               return (
                 /* An editable lane owns its own wheel (curve nudges); display
                    contents keeps the lane's own absolute layout. */
@@ -7746,8 +8346,8 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
                     lane={lane}
                     zoom={zoom}
                     width={timelineWidthPx}
-                    height={trackH}
-                    top={trackIdx * trackH}
+                    height={band.height}
+                    top={trackIdx * trackH + band.top}
                     color={vis.color}
                     toNorm={vis.toNorm}
                     fromNorm={vis.fromNorm}
@@ -7757,6 +8357,31 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
               );
             })}
 
+            {/* The volume line: each track's volume drawn over its lane. A bare
+                line is the track fader, so its drag takes the header fader's own
+                path; a keyframed one is the track's volume lane. Only the line
+                and its keyframes take the pointer. Automation edit mode draws
+                volume lanes with the lane editor above, and the cut tool leaves
+                the lines inert so a cut never moves one. */}
+            {showVolumeLine && !automationEdit && (
+              <TrackVolumeLines
+                tracks={tracks}
+                lanes={automationLanes}
+                zoom={zoom}
+                trackHeight={trackH}
+                width={timelineWidthPx}
+                fromSec={viewport.width > 0 ? viewport.scrollLeft / zoom : 0}
+                toSec={viewport.width > 0 ? (viewport.scrollLeft + viewport.width) / zoom : timelineWidthPx / zoom}
+                interactive={tool !== 'cut'}
+                snap={snapSec}
+                timeStep={nudgeStepSec}
+                onFaderChange={(trackId, v) => writeFader('trackVolume', trackId, v)}
+                onFaderGestureStart={(trackId) => armAutomation(faderTarget('trackVolume', trackId))}
+                onFaderGestureEnd={(trackId) => endAutomation(faderTarget('trackVolume', trackId))}
+                onKeyframeSelected={() => { setSelectedClipIds([]); setSelected(null); }}
+              />
+            )}
+
             {/* Master-FX automation strip (only while editing automation; master
                 lanes have no track row of their own). */}
             {automationEdit && (
@@ -7764,7 +8389,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
                 className="absolute left-0 border-t border-amber-500/30 bg-amber-500/4 pointer-events-none"
                 style={{ top: tracks.length * trackH + 34, width: timelineWidthPx, height: MASTER_STRIP_H }}
               >
-                <span className="absolute top-1 left-2 text-[8px] font-mono uppercase tracking-widest text-amber-400/70">Master FX</span>
+                <span className="absolute top-1 left-2 font-display text-xs font-bold uppercase tracking-widest text-amber-400/70">Master FX</span>
               </div>
             )}
             {automationEdit && masterLanes.map((lane) => {
@@ -7786,6 +8411,44 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
                     editable={editable}
                   />
                 </div>
+              );
+            })}
+
+            {/* One strip per bus with a lane, under the master's: a bus has no
+                row on the timeline, so its insert lanes are drawn here. */}
+            {automationEdit && busLaneStrips.map((b, i) => {
+              const top = tracks.length * trackH + 34 + MASTER_STRIP_H * (i + 1);
+              return (
+                <React.Fragment key={b.id}>
+                  <div
+                    className="absolute left-0 border-t border-purple-500/30 bg-purple-500/4 pointer-events-none"
+                    style={{ top, width: timelineWidthPx, height: MASTER_STRIP_H }}
+                  >
+                    <span className="absolute top-1 left-2 font-display text-xs font-bold uppercase tracking-widest text-purple-300/80">{b.name} FX</span>
+                  </div>
+                  {automationLanes.map((lane) => {
+                    if (lane.target.kind !== 'busFx' || lane.target.trackId !== b.id) return null;
+                    const editable = lane.id === activeLaneId;
+                    if (lane.points.length === 0 && !editable) return null;
+                    const vis = laneVisual(lane);
+                    if (!vis) return null;
+                    return (
+                      <div key={lane.id} className="contents" data-wheel-passthrough={editable ? '' : undefined}>
+                        <AutomationLane
+                          lane={lane}
+                          zoom={zoom}
+                          width={timelineWidthPx}
+                          height={MASTER_STRIP_H}
+                          top={top}
+                          color={vis.color}
+                          toNorm={vis.toNorm}
+                          fromNorm={vis.fromNorm}
+                          editable={editable}
+                        />
+                      </div>
+                    );
+                  })}
+                </React.Fragment>
               );
             })}
 
@@ -7861,7 +8524,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
 
             {/* Drop-here-for-new-track strip — directly below the last lane */}
             <div
-              className="absolute left-0 right-0 border-t border-dashed border-purple-500/30 bg-purple-500/4 flex items-center justify-center text-[9px] font-mono uppercase tracking-widest text-purple-400/60 pointer-events-none"
+              className="absolute left-0 right-0 border-t border-dashed border-purple-500/30 bg-purple-500/4 flex items-center justify-center text-xs font-bold uppercase tracking-widest text-purple-400/60 pointer-events-none"
               style={{ top: tracks.length * trackH, height: 34 }}
             >
               Drop here to create a new track
@@ -7886,20 +8549,20 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
       {/* Status bar */}
       <div className="h-6 border-t border-white/5 bg-black/60 flex items-center justify-between px-3 shrink-0">
         <div className="flex items-center gap-3">
-          <span className="text-[9px] font-mono text-zinc-500 tabular-nums">
+          <span className="text-xs font-bold text-zinc-500 tabular-nums">
             <span ref={footerTcRef}>{formatTimecode(playheadSec)}</span> / {formatTimecode(totalDuration)}
           </span>
-          <span className="text-[8px] font-mono text-zinc-600">
+          <span className="text-xs font-bold tabular-nums text-zinc-600">
             {clips.length} clips · {tracks.length} tracks
           </span>
         </div>
         <div className="flex items-center gap-3">
           {selectedClip ? (
-            <span className="text-[8px] font-mono text-purple-300 uppercase tracking-wider">
+            <span className="text-xs font-bold text-purple-300 uppercase tracking-wider">
               SEL: {selectedClip.label} · {selectedClip.startSec.toFixed(2)}s → {(selectedClip.startSec + selectedClip.durationSec).toFixed(2)}s
             </span>
           ) : (
-            <span className="text-[8px] font-mono text-zinc-700 uppercase tracking-wider">
+            <span className="text-xs font-bold text-zinc-700 uppercase tracking-wider">
               {clips.length === 0 ? 'No clips yet — right-click a lane to add, or drag from LIBRARY' : 'No selection'}
             </span>
           )}
@@ -7993,6 +8656,16 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
               setGainPanel({ clipId: payload.clipId, x: pos?.x ?? 240, y: pos?.y ?? 200 });
             },
           });
+          if (showVolumeLine) {
+            items.push({
+              type: 'item',
+              label: 'Add volume keyframe',
+              icon: <Volume2 className="w-3 h-3" />,
+              hint: `${payload.atSec.toFixed(2)}s`,
+              title: 'Add a keyframe to this track\'s volume line here.',
+              onSelect: () => { addVolumeKeyframe(clip.trackId, payload.atSec); },
+            });
+          }
         }
         // A crossfade is offered only when the selection IS one: two clips on
         // one track with something to cross over. The hint is the length, so
@@ -8045,9 +8718,17 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
         pushSeparator(items);
         items.push({
           type: 'item',
+          label: 'Export Selection…',
+          icon: <Save className="w-3 h-3" />,
+          title: 'Render the selected clips as they play, with their tracks’ plugins, buses and master chain, to the library or a file',
+          onSelect: () => setExportDialogOpen('clips'),
+        });
+        items.push({
+          type: 'item',
           label: 'Send Selection to Init',
           icon: <Wand2 className="w-3 h-3" />,
           hint: 'mix',
+          title: 'Render the selected clips as they play, with their tracks’ plugins, buses and master chain, and use the file as MAKE’s init audio',
           disabled: isSelectionRendering,
           onSelect: () => { sendSelectionToInit(); },
         });
@@ -8059,14 +8740,19 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
           onSelect: () => {
             const selection = getSelectionForInit();
             if (selection.length === 0) return;
-            addBlobsToChimera(
-              selection.map((c) => ({
-                blob: c.audioBlob,
-                mimeType: c.mimeType,
-                label: c.label,
-              })),
-            );
-            onSwitchTab?.('create');
+            // A MIDI clip with no render is rendered first (state/midiRenderQueue).
+            void Promise.all(selection.map((c) => clipWithAudio(c.id)))
+              .then((withAudio) => {
+                addBlobsToChimera(
+                  withAudio.map((c) => ({
+                    blob: c.audioBlob as Blob,
+                    mimeType: c.mimeType,
+                    label: c.label,
+                  })),
+                );
+                onSwitchTab?.('create');
+              })
+              .catch((err) => logError('editor', `Chimera: ${err instanceof Error ? err.message : String(err)}`));
           },
         });
         // Granular bleed: needs a second selected clip to act as the donor.
@@ -8100,12 +8786,18 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
           const noTempo = 'No tempo is known for this clip. Analyse it in the library first.';
           items.push({
             type: 'item',
-            label: `Beat match to project (${Math.round(projectBpm)} bpm)`,
+            label: hasTempoChanges(arrangementTempoMap)
+              ? `Beat match to project (${Math.round(editTempoAtSec(arrangementTempoMap, clip.startSec))} bpm here)`
+              : `Beat match to project (${Math.round(projectBpm)} bpm)`,
             icon: <Gauge className="w-3 h-3" />,
             hint: 'sync',
             disabled: timePitchBusy || anchorBpm === null,
-            title: anchorBpm === null ? noTempo : `Stretch to ${Math.round(projectBpm)} bpm and put the first beat on the grid`,
-            onSelect: () => void beatMatchClips(subjectIds, projectBpm),
+            title: anchorBpm === null
+              ? noTempo
+              : hasTempoChanges(arrangementTempoMap)
+                ? 'Stretch to the tempo the arrangement plays where the clip starts and put the first beat on its beat grid'
+                : `Stretch to ${Math.round(projectBpm)} bpm and put the first beat on the grid`,
+            onSelect: () => void beatMatchClips(subjectIds, projectBpm, true),
           });
           if (others.length > 0) {
             items.push({
@@ -8120,6 +8812,22 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
               },
             });
           }
+          // The song's rhythm analysis as the arrangement's tempo and meter,
+          // bar 1 on this clip's first downbeat (SongTempoDialog previews it).
+          const songEntry = clip.songTime?.entryId ?? clip.libraryEntryId;
+          items.push({
+            type: 'item',
+            label: 'Use song tempo…',
+            icon: <Gauge className="w-3 h-3" />,
+            hint: 'bars',
+            disabled: !songEntry,
+            title: songEntry
+              ? "Set the arrangement's tempo and meter from the song's rhythm analysis, with bar 1 on this clip's first downbeat. Shows what changes first"
+              : 'This clip is not from a library song, so there is no rhythm analysis behind it',
+            onSelect: () => {
+              if (songEntry) useEditorStore.getState().requestSongTempo({ entryId: songEntry, clipId: payload.clipId });
+            },
+          });
           items.push({
             type: 'item',
             label: 'Time / Pitch…',
@@ -8170,11 +8878,66 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
             type: 'item',
             label: 'Instrument',
             icon: <Piano className="w-3 h-3" />,
-            hint: clip.instrumentProgram === undefined ? 'track default' : gmShortName(clip.instrumentProgram),
+            hint: clip.instrumentProgram === undefined
+              ? 'track default'
+              : isPercussionTrack(tracks.find((t) => t.id === clip.trackId))
+                ? `${drumKitName(clip.instrumentProgram)} kit`
+                : gmShortName(clip.instrumentProgram),
             onSelect: () => {
               const pos = clipMenu.position;
               setInstrPanel({ clipId: payload.clipId, x: pos?.x ?? 240, y: pos?.y ?? 200 });
             },
+          });
+          // The clip's audio is a cache (lib/midiRender): keep a render with the
+          // clip, or free it and let the clip play live and render on export. A
+          // render EDIT made only so the clip could be heard offers both: keep it
+          // for good, or (once the clip plays live, when EDIT drops it anyway)
+          // free it. `info.live` reads a muted clip as if unmuted.
+          const info = midiRenderInfo.byId.get(clip.id);
+          if (info) {
+            const queued = midiQueue.running?.clipId === clip.id || midiQueue.waiting.some((w) => w.clipId === clip.id);
+            if (!clip.audioBlob || info.auto) {
+              items.push({
+                type: 'item',
+                label: 'Keep rendered audio',
+                icon: <AudioWaveform className="w-3 h-3" />,
+                hint: queued ? 'rendering' : info.auto ? 'rendered to be heard' : info.live ? 'plays live now' : 'needs it to sound',
+                title: 'Keep the audio with this clip, rendering it now when it has none. Exports and audio edits then use it, and it is re-rendered when the notes or instrument change.',
+                disabled: queued,
+                onSelect: () => { void rerenderMidiClipAudio(clip.id, 'keep'); },
+              });
+            }
+            if (clip.audioBlob) {
+              items.push({
+                type: 'item',
+                label: 'Drop rendered audio',
+                icon: <AudioWaveform className="w-3 h-3" />,
+                // A disabled row takes no pointer, so the reason is in the hint.
+                hint: !info.live ? 'no live instrument' : info.state === 'stale' ? 'out of date' : 'kept',
+                title: 'Free the cached render. The clip plays live on its instrument and renders when an export needs it. Undo brings the audio back.',
+                disabled: !info.live,
+                onSelect: () => {
+                  useEditorStore.getState().updateClip(clip.id, { ...DROP_RENDER_FIELDS });
+                  logInfo('editor', `"${clip.label}" plays live and renders when exported`);
+                },
+              });
+            }
+          }
+        }
+        // ── The song's form as timeline markers ─────────────────────────────
+        // A clip of a library song gets a marker at each of the song's section
+        // starts that it plays (lib/songSections), found first when the song
+        // has none. The markers move and split with the clip; a second add
+        // replaces them.
+        if (clip?.libraryEntryId) {
+          pushSeparator(items);
+          items.push({
+            type: 'item',
+            label: 'Add section markers',
+            icon: <ListTree className="w-3 h-3" />,
+            hint: 'song form',
+            title: 'A timeline marker at each section start of this song (intro, verse, chorus, ...) where this clip plays it. The sections are found first when the song has none; a second add replaces the markers.',
+            onSelect: () => { void addSectionMarkersToClip(payload.clipId); },
           });
         }
         // ── Insert ONE stem beside this clip ────────────────────────────────
@@ -8330,6 +9093,49 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
                 title: 'Move this track one row down (Alt+↓ on its grip)',
                 onSelect: () => moveTracksByOffset([t.id], 1),
               },
+            ] satisfies ContextMenuItem[];
+          })(),
+          { type: 'separator' },
+          // The drum key of the track header, here too, so an empty track can
+          // become a drum track before a part is recorded onto it. A program
+          // is an instrument on one and a kit on the other, so the track's and
+          // its clips' programs are cleared (editorStore setTrackPercussion).
+          {
+            type: 'item',
+            icon: isPercussionTrack(t) ? <Piano className="w-3 h-3" /> : <Drum className="w-3 h-3" />,
+            label: isPercussionTrack(t) ? 'Make melodic track' : 'Make drum track',
+            title: isPercussionTrack(t)
+              ? 'MIDI on this track plays its notes as pitches again'
+              : 'MIDI on this track plays drums on the General MIDI drum channel',
+            onSelect: () => {
+              useEditorStore.getState().setTrackPercussion(t.id, !isPercussionTrack(t));
+              void ensureSoundfontReady();
+            },
+          },
+          // Humanize by section: this track, or every selected track with it, moved together
+          // (a section pushes or lays back as one, a phrase drifts as one, velocities lean to its peak).
+          ...(() => {
+            const sel = useEditorStore.getState().selectedTrackIds;
+            const group = sel.includes(t.id) ? sel : [t.id];
+            const hasMidi = clips.some((c) => group.includes(c.trackId) && c.sourceKind === 'piano-roll' && (c.sourcePianoRoll?.length ?? 0) > 0);
+            const what = group.length > 1 ? `${group.length} selected tracks together` : 'this track';
+            const run = (strength: SectionHumanizeStrength) => {
+              void humanizeTracks({ track_ids: group, strength }).then((r) => {
+                if (r.ok) logInfo('editor', r.message);
+                else logWarn('editor', r.error);
+              });
+            };
+            return [
+              { type: 'header', label: 'Humanize by section' },
+              ...(['light', 'medium', 'strong'] as const).map((strength): ContextMenuItem => ({
+                type: 'item',
+                icon: <Wand2 className="w-3 h-3" />,
+                label: `${strength[0].toUpperCase()}${strength.slice(1)}`,
+                hint: hasMidi ? (group.length > 1 ? `${group.length} tracks` : undefined) : 'No MIDI',
+                disabled: !hasMidi,
+                title: `Humanize the MIDI of ${what} by section, ${strength}: each section pushes or lays back, each phrase drifts, velocities lean toward each phrase's peak`,
+                onSelect: () => run(strength),
+              })),
             ] satisfies ContextMenuItem[];
           })(),
           { type: 'separator' },
@@ -8505,6 +9311,21 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
           { type: 'separator' },
           ...addToTrackItems(target, addMenu.position, (entry) => !isAddSourceEntry(entry)),
         ];
+        // On a lane (not the slot below the last one): a keyframe on that
+        // track's volume line, at the time the menu opened at.
+        const volumeTrackId = target.trackId;
+        if (showVolumeLine && volumeTrackId) {
+          items.push(
+            { type: 'separator' },
+            {
+              type: 'item',
+              label: 'Add volume keyframe',
+              icon: <Volume2 className="w-3 h-3" />,
+              title: 'Add a keyframe to this track\'s volume line here.',
+              onSelect: () => { addVolumeKeyframe(volumeTrackId, target.atSec); },
+            },
+          );
+        }
         return (
           <ContextMenu
             position={addMenu.position}
@@ -8588,6 +9409,23 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
           void onAddMidiFiles(files, takePendingAdd());
         }}
       />
+      <label htmlFor={addMidiTracksInputId} className="sr-only">
+        MIDI file to add as tracks, one track per part
+      </label>
+      <input
+        ref={midiTracksInputRef}
+        id={addMidiTracksInputId}
+        name={addMidiTracksInputId}
+        type="file"
+        accept={MIDI_ACCEPT}
+        tabIndex={-1}
+        className="sr-only"
+        onChange={(e) => {
+          const files = Array.from(e.target.files ?? []);
+          e.target.value = '';
+          void onAddMidiTracksFiles(files, takePendingAdd());
+        }}
+      />
 
       {/* Floating inpaint panel */}
       {inpaintPanel && (
@@ -8597,7 +9435,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
         >
           {/* Header */}
           <div className="flex items-center justify-between">
-            <span className="text-[10px] font-black uppercase tracking-widest text-purple-300 flex items-center gap-1.5">
+            <span className="font-display text-xs font-black uppercase tracking-widest text-purple-300 flex items-center gap-1.5">
               <Paintbrush className="w-3 h-3" /> Inpaint Region
             </span>
             <button onClick={rejectInpaint} className="p-1 hover:bg-white/10 rounded text-zinc-500 hover:text-white transition-colors">
@@ -8611,7 +9449,7 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
               {inpaintPanel.error && (
                 <p
                   role="alert"
-                  className="rounded border border-rose-500/40 bg-rose-500/10 px-2 py-1.5 text-[9px] font-mono leading-relaxed text-rose-200 wrap-break-word"
+                  className="rounded border border-rose-500/40 bg-rose-500/10 px-2 py-1.5 text-xs font-bold tabular-nums leading-relaxed text-rose-200 wrap-break-word"
                 >
                   {inpaintPanel.error}
                 </p>
@@ -8623,32 +9461,32 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
                 placeholder="Describe what to generate in this region…"
                 value={inpaintPrompt}
                 onChange={(e) => setInpaintPrompt(e.target.value)}
-                className="w-full bg-black/40 border border-white/10 rounded px-2 py-1.5 text-[10px] font-mono text-zinc-200 placeholder:text-zinc-600 resize-none outline-none focus:border-purple-500/50 transition-colors"
+                className="w-full bg-black/40 border border-white/10 rounded px-2 py-1.5 text-xs font-bold text-zinc-200 placeholder:text-zinc-600 resize-none outline-none focus:border-purple-500/50 transition-colors"
                 rows={3}
                 autoFocus
               />
               <div className="flex flex-col gap-1">
                 <div className="flex items-center justify-between">
-                  <span className="text-[9px] font-mono text-zinc-500">Steps</span>
-                  <span className="text-[9px] font-mono text-zinc-400">{inpaintSteps}</span>
+                  <span className="text-xs font-bold tabular-nums text-zinc-500">Steps</span>
+                  <span className="text-xs font-bold tabular-nums text-zinc-400">{inpaintSteps}</span>
                 </div>
                 <SlideTrack min={4} max={20} step={1} value={inpaintSteps}
                   onChange={(v) => setInpaintSteps(v)} className="w-full" ariaLabel="Inpaint steps" />
               </div>
               <div className="flex items-center gap-2">
-                <label htmlFor="inpaint-seed" className="text-[9px] font-mono text-zinc-500 shrink-0">Seed</label>
+                <label htmlFor="inpaint-seed" className="text-xs font-bold tabular-nums text-zinc-500 shrink-0">Seed</label>
                 <input
                   id="inpaint-seed"
                   type="number" name="inpaint-seed" value={inpaintSeed}
                   onChange={(e) => setInpaintSeed(parseInt(e.target.value) || -1)}
-                  className="flex-1 bg-black/40 border border-white/10 rounded px-2 py-0.5 text-[9px] font-mono text-zinc-200 outline-none focus:border-purple-500/50 transition-colors"
+                  className="flex-1 bg-black/40 border border-white/10 rounded px-2 py-0.5 text-xs font-bold text-zinc-200 outline-none focus:border-purple-500/50 transition-colors"
                   placeholder="-1 (random)"
                 />
               </div>
               <button
                 onClick={() => void submitInpaint()}
                 disabled={!inpaintPrompt.trim()}
-                className="w-full py-1.5 rounded bg-purple-600/30 border border-purple-500/40 text-purple-200 text-[9px] font-black uppercase tracking-widest hover:bg-purple-600/50 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                className="w-full py-1.5 rounded bg-purple-600/30 border border-purple-500/40 text-purple-200 text-xs font-black uppercase tracking-widest hover:bg-purple-600/50 disabled:opacity-40 disabled:pointer-events-none transition-colors"
               >
                 Generate
               </button>
@@ -8659,8 +9497,8 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
           {inpaintPanel.kind === 'generating' && (
             <div className="flex flex-col items-center gap-3 py-4">
               <div className="w-5 h-5 border-2 border-purple-500/40 border-t-purple-400 rounded-full animate-spin" />
-              <span className="text-[9px] font-mono text-zinc-500 uppercase tracking-widest">Generating…</span>
-              <button onClick={rejectInpaint} className="text-[9px] font-mono text-zinc-600 hover:text-zinc-400 transition-colors">
+              <span className="text-xs font-bold text-zinc-500 uppercase tracking-widest">Generating…</span>
+              <button onClick={rejectInpaint} className="text-xs font-bold tabular-nums text-zinc-600 hover:text-zinc-400 transition-colors">
                 cancel
               </button>
             </div>
@@ -8675,13 +9513,13 @@ export const WaveformEditor: React.FC<{ onSwitchTab?: (tab: string) => void }> =
               <div className="flex gap-2">
                 <button
                   onClick={() => acceptInpaint(inpaintPanel.blob)}
-                  className="flex-1 py-1.5 rounded bg-emerald-600/30 border border-emerald-500/40 text-emerald-200 text-[9px] font-black uppercase tracking-widest hover:bg-emerald-600/50 transition-colors"
+                  className="flex-1 py-1.5 rounded bg-emerald-600/30 border border-emerald-500/40 text-emerald-200 text-xs font-black uppercase tracking-widest hover:bg-emerald-600/50 transition-colors"
                 >
                   Accept
                 </button>
                 <button
                   onClick={rejectInpaint}
-                  className="flex-1 py-1.5 rounded bg-red-600/20 border border-red-500/30 text-red-300 text-[9px] font-black uppercase tracking-widest hover:bg-red-600/40 transition-colors"
+                  className="flex-1 py-1.5 rounded bg-red-600/20 border border-red-500/30 text-red-300 text-xs font-black uppercase tracking-widest hover:bg-red-600/40 transition-colors"
                 >
                   Reject
                 </button>

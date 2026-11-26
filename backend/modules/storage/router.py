@@ -82,7 +82,7 @@ def _dir_stats(path: Path) -> dict:
             with os.scandir(current) as it:
                 for entry in it:
                     try:
-                        if entry.is_symlink():
+                        if entry.is_symlink() or entry.is_junction():
                             continue
                         if entry.is_dir(follow_symlinks=False):
                             stack.append(Path(entry.path))
@@ -97,7 +97,7 @@ def _dir_stats(path: Path) -> dict:
 
 
 def _cached_dir_stats(path: Path, refresh: bool) -> dict:
-    key = str(path).lower()
+    key = os.path.normcase(str(path))
     now = time.monotonic()
     with _size_lock:
         hit = _size_cache.get(key)
@@ -190,7 +190,7 @@ def _windows_locations() -> list[tuple[str, str, Path]]:
     ]
     seen: set[str] = set()
     for i, d in enumerate(_local_search_dirs()):
-        norm = str(d).lower().rstrip("\\/")
+        norm = os.path.normcase(str(d)).rstrip("\\/")
         if norm in seen:
             continue
         seen.add(norm)
@@ -678,9 +678,11 @@ def _lyria_provider_status() -> dict:
     """Lyria runs as an embedded sidecar with its own key handling, so
     "configured" here means the checkout is present and startable, not that a
     key exists: the app's own Settings modal accepts a key at runtime, and the
-    sidecar also passes every Gemini and OpenRouter key theDAW already holds
-    through to the child, which tries them in order. Mock mode needs no key at
-    all, which is the default.
+    sidecar also hands the child the keys from the environment and the Lyria
+    card (plus the assistant's pool: its first Gemini key when nothing else has
+    one, all of it once the user shares it) -- one per provider for an older
+    checkout, an ordered list it fails over through for one with
+    server/keys.ts. Mock mode needs no key at all, which is the default.
     """
     try:
         from backend.modules.lyria.sidecar import is_mock, probe
@@ -712,7 +714,9 @@ def _lyria_provider_status() -> dict:
             if external:
                 summary = (
                     "Running, but not started by theDAW (an external process "
-                    "already holds the port): its cost mode is unknown."
+                    "already holds the port): its cost mode is unknown. Press "
+                    "Restart with current keys in the Lyria tab to hand it "
+                    "theDAW's keys and cost mode."
                 )
             else:
                 summary = (
@@ -747,6 +751,13 @@ def _lyria_provider_status() -> dict:
             summary = f"Install failed: {install.get('error')}"
         else:
             summary = " ".join(issues)
+        # The check a checkout passes before it is handed keys
+        # (sidecar.verify_checkout): a failed one runs with none, and the
+        # card says so in its summary and in its own alert line.
+        verify = status.get("verify")
+        if isinstance(verify, dict) and verify.get("ok") is False:
+            summary = f"{summary} No keys handed: {verify.get('reason')}".strip()
+        record = status.get("checkout_record") or {}
         return {
             "id": "lyria",
             "label": "Lyria 3 Pro",
@@ -776,6 +787,14 @@ def _lyria_provider_status() -> dict:
                 "project_path": status.get("project_path"),
                 "repo": status.get("repo"),
                 "repo_url": status.get("repo_url"),
+                # The commit the checkout is at, the one theDAW recorded at
+                # the last Install, Update or start, and the key check.
+                "head": status.get("head"),
+                "commit": record.get("commit"),
+                "commit_event": record.get("commit_event"),
+                "recorded_at": record.get("recorded_at"),
+                "ran_version": record.get("ran_version"),
+                "verify": verify if isinstance(verify, dict) else None,
                 "git": bool(status.get("git")),
                 "node": bool(status.get("node")),
                 "npm": bool(status.get("npm")),
@@ -843,7 +862,8 @@ def _demucs_provider_status() -> dict:
                     "recommended": ok,
                     "reason": status.get("demucs_version")
                     or status.get("demucs_error"),
-                }
+                },
+                _larsnet_chip(status.get("larsnet") or {}),
             ],
             "details": status,
         }
@@ -851,13 +871,53 @@ def _demucs_provider_status() -> dict:
         return _unavailable_provider("demucs", "Demucs / Stems", str(e))
 
 
+def _larsnet_chip(larsnet: dict) -> dict:
+    """The Stems card's chip for the LARSNET drum-split weights (the probe's
+    ``larsnet`` report): green when every kit part's checkpoint is on disk,
+    blue while they are still in their zip, red naming the missing parts."""
+    state = larsnet.get("state") or "missing"
+    missing = list(larsnet.get("missing") or [])
+    if state == "present":
+        source = "local"
+        reason = "Every kit part's weights are on disk; 12-stem runs split the drums."
+    elif state == "packed":
+        source = "cached"
+        reason = (
+            "The weights are in pretrained_larsnet_models.zip; the first 12-stem "
+            "run unpacks them."
+        )
+    else:
+        source = "missing"
+        reason = (
+            f"Missing weights: {', '.join(missing) or 'all'}. 12-stem runs keep "
+            "the undivided drums stem."
+        )
+    return {
+        "id": "larsnet-weights",
+        "label": "LARSNET drum weights",
+        "source": source,
+        "path": larsnet.get("models_dir"),
+        "recommended": False,
+        "reason": reason,
+    }
+
+
 def _midi_provider_status() -> dict:
     try:
-        from backend.modules.midi.engine import engine_capabilities
+        from backend.modules.midi.engine import (
+            engine_capabilities,
+            engine_unavailable_reasons,
+        )
 
         caps = engine_capabilities()
+        reasons = engine_unavailable_reasons()
         engines = [name for name, ok in caps.items() if ok]
-        ready = bool(engines)
+        # The drum engine needs nothing and is always there; the card is ready
+        # when a pitched engine is, the one a full track or a pitched stem
+        # converts with (the /api/midi capability report's ``ok``).
+        ready = bool(
+            caps.get("basic_pitch") or caps.get("piano_transcription_inference")
+        )
         return {
             "id": "midi",
             "label": "MIDI Engines",
@@ -866,7 +926,8 @@ def _midi_provider_status() -> dict:
             # that calls /api/midi/install for the user.
             "summary": ", ".join(engines)
             if ready
-            else "No MIDI engine installed yet. Install one to convert audio to MIDI.",
+            else "No pitched MIDI engine installed yet; only drum stems convert. "
+            "Install one to convert audio to MIDI.",
             "active": ready,
             "models": [
                 {
@@ -874,6 +935,7 @@ def _midi_provider_status() -> dict:
                     "label": name.replace("_", " ").title(),
                     "source": "local" if ok else "missing",
                     "recommended": name == "basic_pitch" and ok,
+                    "reason": None if ok else reasons.get(name),
                 }
                 for name, ok in caps.items()
             ],
@@ -1119,7 +1181,7 @@ def _allowed_open_roots() -> list[str]:
     distro = _wsl_distro()
     if distro:
         roots.append(f"\\\\wsl.localhost\\{distro}")
-    return [os.path.normpath(r).lower().rstrip("\\/") for r in roots]
+    return [os.path.normcase(os.path.normpath(r)).rstrip("\\/") for r in roots]
 
 
 @router.post("/open", dependencies=[Depends(refuse_cross_site)])
@@ -1132,7 +1194,7 @@ def storage_open(body: OpenBody) -> dict:
     token."""
     target = body.path.strip()
     location = os.path.normpath(target) if target else target
-    normalized = location.lower().rstrip("\\/")
+    normalized = os.path.normcase(location).rstrip("\\/")
     if not any(
         normalized == root
         or normalized.startswith(root + "\\")

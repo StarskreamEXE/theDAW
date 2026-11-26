@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -24,39 +25,58 @@ from pydantic import BaseModel
 from backend.modules.vst.scanner import (
     Vst3PluginInfo,
     carry_over_metadata,
+    list_plugin_classes,
     scan_vst3_directories,
     load_cached_scan,
     read_cache_entries,
-    save_scan_cache,
+    save_scan,
     start_background_enrichment,
+    vst3_install_folder,
 )
-from backend.modules.vst.host import (
-    param_key,
+from backend.modules.vst.host import param_key, list_builtin_effects
+
+# Every call below that loads a third-party plugin runs it in a worker process
+# (isolation.py), so a plugin that crashes takes down its worker, not this
+# server.
+from backend.modules.vst.isolation import (
+    PluginProcessError,
     load_plugin,
     unload_plugin,
     get_instance,
     list_instances,
     process_chain,
     process_with_plugin,
-    list_builtin_effects,
+    render_instrument,
 )
 from backend.modules.vst.live_host import HostLocator, _os_reason
+from backend.modules.vst.param_automation import (
+    AUTOMATION_BLOCK_SIZE,
+    ParamAutomation,
+    parse_param_automation,
+)
 from backend.modules.vst import path_policy
 from backend.modules.vst.path_policy import (
     PluginPathError,
     check_plugin_path,
-    root_contains,
 )
 from backend.modules.genaiproxy.access import _caller_is_loopback
-from backend.lib.cross_site import refuse_cross_site, require_loopback_or_launch_token
+from backend.lib.cross_site import (
+    refuse_cross_site,
+    require_loopback_launch_or_pairing_token,
+    require_loopback_or_launch_token,
+)
+from backend.lib.lan_paths import require_project_root_for_lan
 from backend.lib.known_paths import is_remote_or_device_path
 from backend.lib import paths
 from backend.lib.launch_token import child_env
+from backend.lib.procs import is_zombie
 
 log = logging.getLogger(__name__)
 
 #: Render subprocesses are headless: no console window may flash on Windows.
-_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+_NO_WINDOW = (
+    getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+)
 router = APIRouter(dependencies=[Depends(refuse_cross_site)])
 
 # Per-plugin captured editor state (from the native-GUI sidecar) lands here.
@@ -100,15 +120,39 @@ def _require_loopback(request: Request) -> None:
         )
 
 
+def _require_this_machine_for_editor(request: Request) -> None:
+    """403 for the plugin editor routes unless this machine's own UI or the
+    desktop shell is asking.
+
+    A paired device passes the scan and render routes, but a plugin's own
+    window opens on the computer running theDAW, where a user on another
+    device can neither see nor close it (and closing it is what captures the
+    plugin's settings). So these stay loopback-or-launch-token, and the
+    refusal says why in words the MIX error line can show as-is."""
+    try:
+        require_loopback_or_launch_token(request)
+    except HTTPException as e:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Plugin windows open on the computer running theDAW. Open this "
+                "plugin's window there."
+            ),
+        ) from e
+
+
 def _validated_plugin_path(raw: str) -> Path:
     """A browser-supplied ``plugin_path``, policed by ``path_policy`` (R5-2).
 
     Validates shape (a real ``.vst3`` path, no UNC/network path) and
     containment inside ``path_policy.allowed_roots()`` — the same directories
-    the scanner offers in the UI. Deliberately does not check existence:
-    ``path_policy.check_plugin_path`` never touches the filesystem beyond
-    ``resolve()``, so callers that want a specific "not found" message do
-    that check themselves, afterward, using the returned path.
+    the scanner offers in the UI, a plugin linked into one of them included
+    (``path_policy.is_allowed``). Deliberately does not check existence:
+    ``path_policy.check_plugin_path`` reads the filesystem only to resolve
+    the path and, for a path outside every root once resolved, to find the
+    links inside the roots; it never asks whether the plugin itself exists.
+    Callers that want a specific "not found" message do that check
+    themselves, afterward, using the returned path.
     """
     try:
         return check_plugin_path(raw)
@@ -131,8 +175,8 @@ def _validated_scan_directory(raw: str) -> Path:
         resolved = Path(raw).resolve(strict=False)
     except (OSError, ValueError):
         raise HTTPException(status_code=400, detail="path could not be resolved.")
-    roots = path_policy.allowed_roots()
-    if not any(root_contains(root, resolved) for root in roots):
+    if not path_policy.is_allowed(raw, resolved):
+        roots = path_policy.allowed_roots()
         if not roots:
             # "not inside any of the 0 allowed VST3 directories" tells the
             # user nothing they can act on — this is the one case where NO
@@ -224,7 +268,9 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    return True
+    # A child that exited and was not reaped yet still answers signal 0 on
+    # Linux and macOS; a zombie runs nothing, so it is gone.
+    return not is_zombie(pid)
 
 
 def _editor_alive(plugin_path: str) -> bool:
@@ -266,6 +312,9 @@ class ProcessRequest(BaseModel):
 
 class ScanResponse(BaseModel):
     plugins: list[dict]
+    # The folder an empty plugin list tells the user to install into: the
+    # first standard VST3 folder the scan reads on this machine.
+    install_folder: str = ""
 
 
 class EditorRequest(BaseModel):
@@ -306,14 +355,17 @@ def scan_vst3(
     """Scan standard VST3 directories.
 
     Serves the cache when it is still valid for the current contents of the scan
-    roots; ``refresh=true`` forces a fresh walk and gives previously failed
-    plugins another chance. Plugins this host cannot load are withheld unless
-    ``include_unloadable`` asks for them, so the UI never offers a dead tile.
+    roots; ``refresh=true`` forces a fresh walk and gives plugins that failed to
+    load, or ran out of load-probe timeouts, another chance. A fresh walk lists
+    each new module's classes through the native host before it answers, so
+    the answer already says which plugins are instruments; ``enrich=false``
+    opens no plugin at all. Plugins this host cannot load (the background load
+    probe failed on them, or died) are withheld unless ``include_unloadable``
+    asks for them, so the UI never offers a dead tile.
 
-    Gated: this is what hands a LAN caller the absolute plugin paths that
-    make finding a ``/load``/``/process``/``/process-file`` LAN reachability
-    gap exploitable in the first place -- enumerating installed plugins is
-    itself information this machine's filesystem layout should not leak.
+    Gated: this hands a caller the absolute plugin paths of this machine, and
+    enumerating installed plugins is itself information this machine's
+    filesystem layout should not leak to an unknown LAN caller.
 
     This route IS reachable from the LAN, not just from this machine's own
     UI: ``frontend/vite.config.ts`` and ``electron-ui/electron.vite.config.ts``
@@ -325,30 +377,38 @@ def scan_vst3(
     arrives here as a genuine LAN peer -- uvicorn's ``forwarded_allow_ips``
     is pinned to ``127.0.0.1`` in ``backend/run.py``, so ``request.client``
     is rewritten from ``X-Forwarded-For`` only for a proxy connecting from
-    loopback, and this gate then 403s it like any other LAN caller. That is
-    the point of this gate, not a theoretical case: without it, a LAN
-    browser that loaded the desktop UI could scan for installed plugins.
-    The failure is visible to the user of that LAN session --
-    ``frontend/src/state/vstStore.ts`` writes ``VST SCAN FAILED: <msg>`` to
-    the status bar -- and MIX over LAN could not have worked regardless,
-    since ``/load``, ``/process-file`` and ``/open-editor`` are gated the
-    same way.
+    loopback. The gate therefore accepts the LAN pairing token the same way
+    the project routes do: a device opened from the Mobile Access share link
+    (which carries ``#pair=<token>``, see ``frontend/src/lib/pairing.ts``)
+    sends it on every request and gets MIX, and an unpaired LAN browser is
+    refused. ``frontend/src/state/vstStore.ts`` shows that refusal in the
+    MIX effects browser as "pair this device", not as a failure.
     """
-    require_loopback_or_launch_token(request)
+    require_loopback_launch_or_pairing_token(request)
     plugins: list[Vst3PluginInfo] | None = None
     if not refresh:
         plugins = load_cached_scan()
     if plugins is None:
         plugins = scan_vst3_directories()
         carry_over_metadata(plugins, read_cache_entries(), retry_failed=refresh)
-        save_scan_cache(plugins)
+        if enrich:
+            # A module's factory names its classes' vendor, version and
+            # instrument/effect category in well under a second, so the list
+            # the user opened says which plugins are instruments.
+            list_plugin_classes(plugins)
+        # A rescan is counted as it is saved, so a metadata worker still
+        # running from an earlier scan does not write back the verdicts the
+        # rescan just dropped, and takes up the rescan's list when it is done.
+        save_scan(plugins, rescan=refresh)
     body = _plugin_dicts(plugins, include_unloadable)
     if enrich:
-        # Vendor/version/category only come from opening the plugin, which is far
-        # too slow to hold a request; the worker fills the cache in and the next
-        # scan serves it.
+        # Every new plugin is still loaded once through pedalboard, out of
+        # process, to learn whether the server's own host survives it, and
+        # that load classifies what the native host could not list. It is far
+        # too slow to hold a request; the worker fills the cache in and the
+        # next scan serves it.
         start_background_enrichment(plugins)
-    return ScanResponse(plugins=body)
+    return ScanResponse(plugins=body, install_folder=vst3_install_folder())
 
 
 @router.get("/scan/{path:path}", response_model=ScanResponse)
@@ -378,37 +438,48 @@ def scan_vst3_custom(path: str, request: Request, include_unloadable: bool = Fal
     ``...\\Common Files\\VST3\\`` — which ``/scan`` (no ``path``) does not
     offer on its own since it always walks every standard root at once.
 
-    Gated for the same reason ``/scan`` is: it hands back absolute plugin
-    paths.
+    Gated for the same reason, and the same way, ``/scan`` is: it hands back
+    absolute plugin paths.
     """
-    require_loopback_or_launch_token(request)
+    require_loopback_launch_or_pairing_token(request)
     resolved = _validated_scan_directory(path)
     plugins = scan_vst3_directories(extra_paths=[str(resolved)])
-    return ScanResponse(plugins=_plugin_dicts(plugins, include_unloadable))
+    return ScanResponse(
+        plugins=_plugin_dicts(plugins, include_unloadable),
+        install_folder=vst3_install_folder(),
+    )
 
 
 @router.post("/load")
 def load_vst(req: LoadRequest, request: Request):
     """Load a VST3 plugin and return its parameter descriptors.
 
-    Gated: this initializes a third-party native DLL inside the server
-    process and leaks an instance into ``_instances`` with no cap -- a LAN
-    caller looping this with a fresh ``instance_id`` each time must not be
-    able to.
+    The plugin is loaded in a worker process of its own
+    (``isolation.load_plugin``), which holds it until ``/unload``; a plugin
+    that crashes while loading is a 502 naming it, and this server keeps
+    running.
+
+    Gated: this initializes a third-party native DLL and registers an
+    instance (and its worker) with no cap -- an unknown LAN caller looping
+    this with a fresh ``instance_id`` each time must not be able to. A paired
+    device is a known caller, the same as for the project routes.
     """
-    require_loopback_or_launch_token(request)
+    require_loopback_launch_or_pairing_token(request)
     resolved = _validated_plugin_path(req.plugin_path)
     try:
         inst = load_plugin(str(resolved), req.instance_id)
+        parameters = inst.parameters
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except PluginProcessError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to load VST3: {e}")
     return {
         "instance_id": inst.instance_id,
         "plugin_name": inst.plugin_name,
         "plugin_path": inst.plugin_path,
-        "parameters": inst.parameters,
+        "parameters": parameters,
     }
 
 
@@ -416,11 +487,12 @@ def load_vst(req: LoadRequest, request: Request):
 def get_loaded_plugins(request: Request):
     """List all currently loaded plugin instances.
 
-    Gated: this hands back absolute plugin paths (the same leak ``/scan``'s
-    docstring already flags) and the live ``instance_id``s that a LAN caller
-    would need to target ``/param/{instance_id}`` or ``/unload/{instance_id}``.
+    Gated like ``/scan``: this hands back absolute plugin paths (the same
+    leak ``/scan``'s docstring already flags) and the live ``instance_id``s
+    that a caller would need to target ``/param/{instance_id}`` or
+    ``/unload/{instance_id}``.
     """
-    require_loopback_or_launch_token(request)
+    require_loopback_launch_or_pairing_token(request)
     return list_instances()
 
 
@@ -444,11 +516,18 @@ def process_audio(req: ProcessRequest, request: Request):
     has only ONE leading backslash, so the raw-text regex misses it, but
     Windows honours the prefix and ``Path.resolve()`` normalises it to
     ``\\\\host\\share\\x``, which the same check then catches.
+
+    A paired device passes the gate the same way it does on the project
+    routes, and is confined the same way too: both paths must sit inside the
+    projects folder or the library tree (``backend.lib.lan_paths``), checked
+    before the file is touched so a refusal says nothing about what exists.
+    This machine's own UI keeps naming any local path.
     """
-    require_loopback_or_launch_token(request)
-    import soundfile as sf
+    require_loopback_launch_or_pairing_token(request)
+    import numpy as np
 
     from backend.lib.audio_depth import write_like_source
+    from backend.lib.audio_io import load_audio_array
 
     def _reject_remote_or_device(raw: str) -> Path:
         """The resolved ``Path`` for ``raw``, after rejecting it (400) as a
@@ -477,17 +556,23 @@ def process_audio(req: ProcessRequest, request: Request):
         return resolved
 
     src = _reject_remote_or_device(req.audio_path)
+    require_project_root_for_lan(str(src), request, what="audio_path")
     resolved_output_path = None
     if req.output_path:
         resolved_output_path = _reject_remote_or_device(req.output_path)
+        require_project_root_for_lan(
+            str(resolved_output_path), request, what="output_path"
+        )
 
     if not src.is_file():
         raise HTTPException(
             status_code=404, detail=f"Audio file not found: {req.audio_path}"
         )
     try:
-        # soundfile returns (frames, channels) float32 — the layout pedalboard expects.
-        audio, sr = sf.read(str(src), dtype="float32", always_2d=True)
+        # load_audio_array answers (channels, frames) float32; pedalboard and
+        # write_like_source below both want (frames, channels).
+        channels_first, sr = load_audio_array(src)
+        audio = np.ascontiguousarray(channels_first.T)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Could not read audio: {e}")
 
@@ -495,6 +580,8 @@ def process_audio(req: ProcessRequest, request: Request):
         processed = process_chain(req.instance_ids, audio, sr)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=e.args[0])
+    except PluginProcessError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"VST processing failed: {e}")
 
@@ -663,6 +750,9 @@ def _render_with_thedaw_host(
     state_blob: bytes | None,
     param_map: dict,
     warnings: list[str],
+    midi_events: list[tuple[int, bytes]] | None = None,
+    tail_seconds: str = "auto",
+    automation: list[ParamAutomation] | None = None,
 ) -> bytes:
     """Render the audio already staged at ``in_path`` through
     ``thedaw-vst-host --render``.
@@ -706,10 +796,31 @@ def _render_with_thedaw_host(
             "--out",
             str(out_path),
             "--block-size",
-            "1024",
+            # A parameter moves at the start of a block, so an automated print
+            # runs shorter blocks: that is the time resolution of its automation.
+            str(AUTOMATION_BLOCK_SIZE) if automation else "1024",
             "--tail-seconds",
-            "auto",
+            tail_seconds,
         ]
+        if automation:
+            automation_path = work / "automation.json"
+            automation_path.write_text(
+                json.dumps([a.to_host_json() for a in automation]), encoding="utf-8"
+            )
+            temp_paths.append(automation_path)
+            cmd += ["--automation-json", str(automation_path)]
+        if midi_events:
+            # An instrument: the MIDI it plays, one "<frame> <status> <data...>" line each.
+            midi_path = work / "midi.txt"
+            midi_path.write_text(
+                "".join(
+                    f"{frame} {' '.join(str(b) for b in data)}\n"
+                    for frame, data in midi_events
+                ),
+                encoding="ascii",
+            )
+            temp_paths.append(midi_path)
+            cmd += ["--midi-events", str(midi_path)]
         if plugin_name:
             cmd += ["--plugin-name", plugin_name]
         if state_blob:
@@ -807,18 +918,34 @@ async def process_file(
     raw_state: str = Form(""),
     state_host: str = Form(""),
     plugin_name: str = Form(""),
+    automation: str = Form(""),
 ):
     """Process an UPLOADED audio file through one VST3 plugin; return WAV bytes.
 
     Stateless mirror of /api/studio/process so a VST3 can be one stage of the
     MIX effect chain: the frontend uploads the running audio plus the plugin
     path and receives processed WAV back. The plugin is loaded fresh and
-    discarded (never added to the instance registry).
+    discarded (never added to the instance registry), in a worker process of
+    its own (``isolation.process_with_plugin``): a plugin that crashes is a
+    502 naming it, and this server keeps running.
 
-    Gated: this loads and runs a plugin, same as ``/load`` and ``/process``.
+    Gated: this loads and runs a plugin, same as ``/load`` and ``/process``,
+    and a paired device passes the same way (MIX on a device opened from the
+    share link renders its VST stages here).
+
+    ``automation`` moves the plugin's parameters as the file plays: EDIT's
+    automation lanes on this insert, as curves over the file's frames (see
+    ``param_automation``). Both renderers apply it block by block; a body that
+    is not that shape is refused, never rendered without it.
     """
-    require_loopback_or_launch_token(request)
-    import soundfile as sf
+    require_loopback_launch_or_pairing_token(request)
+    try:
+        param_automation = parse_param_automation(automation)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid automation: {e}")
+    import numpy as np
+
+    from backend.lib.audio_io import load_audio_array, save_audio
 
     resolved = _validated_plugin_path(plugin_path)
     if not resolved.exists():
@@ -912,6 +1039,7 @@ async def process_file(
                 state_blob,
                 host_params,
                 host_warnings,
+                automation=param_automation or None,
             )
         finally:
             # Covers the upload read above as well as the render below — a
@@ -928,8 +1056,10 @@ async def process_file(
 
     try:
         data = await audio.read()
-        # soundfile returns (frames, channels) float32 — the layout pedalboard expects.
-        signal, sr = sf.read(io.BytesIO(data), dtype="float32", always_2d=True)
+        # load_audio_array answers (channels, frames) float32; pedalboard wants
+        # (frames, channels).
+        channels_first, sr = load_audio_array(data)
+        signal = np.ascontiguousarray(channels_first.T)
     except Exception as e:
         raise HTTPException(
             status_code=400, detail=f"Could not read uploaded audio: {e}"
@@ -946,18 +1076,32 @@ async def process_file(
         param_map = {}
 
     try:
-        processed = process_with_plugin(
-            plugin_path, signal, sr, param_map, raw_state or None, warnings
+        # Off the event loop: the worker runs as long as the plugin takes.
+        # The automation keyword goes only where there is automation, so the
+        # plain call keeps its six-argument shape.
+        automation_kw = {"automation": param_automation} if param_automation else {}
+        processed = await asyncio.to_thread(
+            process_with_plugin,
+            plugin_path,
+            signal,
+            sr,
+            param_map,
+            raw_state or None,
+            warnings,
+            **automation_kw,
         )
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except PluginProcessError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"VST processing failed: {e}")
 
     buf = io.BytesIO()
     # Float WAV: this is one stage of a chain, and 16-bit here would requantize
-    # the signal at every plugin it passes through.
-    sf.write(buf, processed, sr, format="WAV", subtype="FLOAT")
+    # the signal at every plugin it passes through. save_audio takes
+    # (channels, frames); processed is (frames, channels).
+    save_audio(buf, np.asarray(processed).T, sr, format="wav", subtype="FLOAT")
     headers: dict[str, str] = {}
     if warnings:
         # The body is audio, so a state or parameter that did not apply has to
@@ -965,6 +1109,355 @@ async def process_file(
         headers["X-Vst-Warnings"] = json.dumps(warnings, ensure_ascii=True)[:4000]
         headers["Access-Control-Expose-Headers"] = "X-Vst-Warnings"
     return Response(content=buf.getvalue(), media_type="audio/wav", headers=headers)
+
+
+#: /render-midi limits. A part is at most an hour long and carries at most a
+#: million messages; a request renders at most 64 tracks. Each is far past any
+#: arrangement EDIT holds and small enough that a bad request cannot pin the
+#: plugin thread for long. The audio a request asks for, all its tracks
+#: together, also stays under THEDAW_VST_RENDER_MAX_BYTES (2 GiB by default).
+RENDER_MIDI_MAX_TRACKS = 64
+RENDER_MIDI_MAX_SECONDS = 3600.0
+RENDER_MIDI_MAX_EVENTS = 1_000_000
+RENDER_MIDI_MIN_RATE = 8000
+RENDER_MIDI_MAX_RATE = 192000
+RENDER_MIDI_MAX_CHANNELS = 8
+_RENDER_MIDI_MAX_ID_CHARS = 200
+
+
+class RenderMidiEvent(BaseModel):
+    #: Seconds from the start of the render.
+    t: float
+    #: One channel voice message: the status byte, then its data bytes.
+    data: list[int]
+
+
+class RenderMidiTrack(BaseModel):
+    track_id: str
+    plugin_path: str
+    raw_state: str = ""
+    #: Which host captured ``raw_state`` (``vst.state_host``): ``thedaw`` renders
+    #: through our own host, which reads the state it wrote; anything else
+    #: renders through pedalboard.
+    state_host: str = ""
+    params: dict[str, float] = {}
+    #: Seconds of audio to render, the release tail included.
+    duration: float
+    events: list[RenderMidiEvent]
+
+
+class RenderMidiRequest(BaseModel):
+    sample_rate: int = 44100
+    channels: int = 2
+    tracks: list[RenderMidiTrack]
+
+
+def _render_midi_messages(track: RenderMidiTrack) -> list[tuple[bytes, float]]:
+    """A track's events as pedalboard's ``(bytes, seconds)`` list, in time order.
+
+    A message before 0 s is played at 0 s; one at or past the track's duration
+    is left out, since pedalboard would ignore it anyway. The sort is stable, so
+    a note-off and a note-on at one instant keep the order the caller wrote.
+    """
+    from backend.modules.vst.host import midi_message_bytes
+
+    out: list[tuple[bytes, float]] = []
+    for i, event in enumerate(track.events):
+        if not math.isfinite(event.t):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Track {track.track_id}: event {i} has no finite time.",
+            )
+        try:
+            data = midi_message_bytes(event.data)
+        except ValueError as e:
+            raise HTTPException(
+                status_code=400, detail=f"Track {track.track_id}: event {i}: {e}."
+            )
+        t = max(0.0, float(event.t))
+        if t < track.duration:
+            out.append((data, t))
+    out.sort(key=lambda m: m[1])
+    return out
+
+
+def _multipart(parts: list[tuple[str, str, str | None, bytes]]) -> tuple[bytes, str]:
+    """``multipart/form-data`` bytes for ``(name, content_type, filename, body)``
+    parts, and the Content-Type header that names the boundary."""
+    boundary = "thedaw-render-" + os.urandom(12).hex()
+    chunks: list[bytes] = []
+    for name, content_type, filename, body in parts:
+        disposition = f'form-data; name="{name}"'
+        if filename:
+            disposition += f'; filename="{filename}"'
+        chunks.append(
+            (
+                f"--{boundary}\r\nContent-Disposition: {disposition}\r\n"
+                f"Content-Type: {content_type}\r\n\r\n"
+            ).encode("ascii")
+        )
+        chunks.append(body)
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode("ascii"))
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def _render_instrument_with_thedaw_host(
+    track: RenderMidiTrack,
+    plugin_path: str,
+    messages: list[tuple[bytes, float]],
+    sample_rate: int,
+    channels: int,
+    warnings: list[str],
+) -> tuple[bytes, int]:
+    """One instrument track through ``thedaw-vst-host --render --midi-events``.
+
+    The host renders a file, so it is handed ``duration`` seconds of silence at
+    the render's rate and channel count, the track's messages at their sample
+    frames, its state and parameters, and no tail of its own (the duration
+    already carries the release). Returns the WAV and its frame count.
+    """
+    import numpy as np
+    import soundfile as sf
+
+    from backend.lib.audio_io import save_audio
+
+    frames = int(round(track.duration * sample_rate))
+    try:
+        _RENDER_DIR.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix="render-midi-", dir=str(_RENDER_DIR)))
+    except OSError as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not create the render directory: {_os_reason(e)}",
+        )
+    try:
+        in_path = work / "in.wav"
+        try:
+            save_audio(
+                in_path,
+                np.zeros((channels, frames), dtype=np.float32),
+                sample_rate,
+                format="wav",
+                subtype="FLOAT",
+            )
+        except OSError as e:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Could not stage the render input: {_os_reason(e)}",
+            )
+        state_blob = base64.b64decode(track.raw_state) if track.raw_state else None
+        events = [(int(round(t * sample_rate)), data) for data, t in messages]
+        wav = _render_with_thedaw_host(
+            work,
+            in_path,
+            plugin_path,
+            "",
+            state_blob,
+            dict(track.params),
+            warnings,
+            events,
+            "0",
+        )
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    try:
+        rendered_frames = int(sf.info(io.BytesIO(wav)).frames)
+    except Exception:
+        rendered_frames = frames
+    return wav, rendered_frames
+
+
+@router.post("/render-midi")
+def render_midi(req: RenderMidiRequest, request: Request):
+    """Render EDIT MIDI tracks through their VST3 instruments.
+
+    Each track names its instrument (``plugin_path``, with the ``raw_state``
+    captured from its editor and any ``params``), the seconds to render and its
+    messages: notes, controller changes (modulation, volume, pan, expression,
+    the pedal and any other CC the part writes), pressure and pitch bend, each
+    at its second. Every track is rendered on its own through a fresh plugin,
+    in request order, in a worker process (``isolation.render_instrument``):
+    an instrument that crashes is a 502 naming the track and the plugin, and
+    this server keeps running.
+
+    The answer is ``multipart/form-data``: a ``report`` part (JSON:
+    ``{"tracks": [{"track_id", "part", "frames", "sample_rate", "warnings"}]}``)
+    and one ``audio/wav`` part per track, 32-bit float, named in the report.
+
+    Gated the way ``/process-file`` is: this loads and runs plugins, and a
+    paired device passes. Plugin paths go through the same ``path_policy``
+    containment as every other plugin route.
+    """
+    require_loopback_launch_or_pairing_token(request)
+    import numpy as np
+
+    from backend.lib.audio_io import save_audio
+
+    if not req.tracks:
+        raise HTTPException(status_code=400, detail="No tracks to render.")
+    if len(req.tracks) > RENDER_MIDI_MAX_TRACKS:
+        raise HTTPException(
+            status_code=413,
+            detail=f"At most {RENDER_MIDI_MAX_TRACKS} tracks render in one request.",
+        )
+    if not RENDER_MIDI_MIN_RATE <= req.sample_rate <= RENDER_MIDI_MAX_RATE:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"sample_rate must be {RENDER_MIDI_MIN_RATE}-{RENDER_MIDI_MAX_RATE} Hz."
+            ),
+        )
+    if not 1 <= req.channels <= RENDER_MIDI_MAX_CHANNELS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"channels must be 1-{RENDER_MIDI_MAX_CHANNELS}.",
+        )
+
+    # Every track is checked before any plugin loads, so a bad last track does
+    # not cost the user the minutes the first ones took.
+    plans: list[tuple[RenderMidiTrack, str, list[tuple[bytes, float]]]] = []
+    # The float32 audio the request asks for, all tracks together: it is held in
+    # memory as rendered and again in the multipart answer, so it stays under
+    # the same byte budget a /process-file upload has.
+    budget = _render_max_upload_bytes()
+    asked_bytes = 0
+    for track in req.tracks:
+        if not track.track_id or len(track.track_id) > _RENDER_MIDI_MAX_ID_CHARS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"track_id must be 1-{_RENDER_MIDI_MAX_ID_CHARS} characters.",
+            )
+        if not (
+            math.isfinite(track.duration)
+            and 0 < track.duration <= RENDER_MIDI_MAX_SECONDS
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Track {track.track_id}: duration must be above 0 and at most "
+                    f"{int(RENDER_MIDI_MAX_SECONDS)} seconds."
+                ),
+            )
+        asked_bytes += int(round(track.duration * req.sample_rate)) * req.channels * 4
+        if asked_bytes > budget:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"The render would hold {asked_bytes} bytes of audio, past the "
+                    f"{budget} byte budget (THEDAW_VST_RENDER_MAX_BYTES): render "
+                    "fewer tracks, a shorter span, a lower rate or fewer channels."
+                ),
+            )
+        if len(track.events) > RENDER_MIDI_MAX_EVENTS:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"Track {track.track_id}: at most {RENDER_MIDI_MAX_EVENTS} "
+                    "MIDI messages render in one track."
+                ),
+            )
+        if len(track.raw_state) > _RENDER_MAX_RAW_STATE_CHARS:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Track {track.track_id}: raw_state is too large.",
+            )
+        resolved = _validated_plugin_path(track.plugin_path)
+        if not resolved.exists():
+            raise HTTPException(
+                status_code=404,
+                detail=f"VST3 instrument not found: {track.plugin_path}",
+            )
+        mode = (track.state_host or "").strip().lower() or "pedalboard"
+        if mode not in ("pedalboard", "thedaw"):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Track {track.track_id}: unknown state_host {track.state_host!r}: "
+                    "expected 'thedaw' or 'pedalboard'."
+                ),
+            )
+        if mode == "thedaw" and track.raw_state:
+            try:
+                base64.b64decode(track.raw_state, validate=True)
+            except (binascii.Error, ValueError) as e:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Track {track.track_id}: raw_state was not valid base64: {e}",
+                )
+        plans.append((track, str(resolved), _render_midi_messages(track)))
+
+    report: list[dict] = []
+    parts: list[tuple[str, str, str | None, bytes]] = []
+    for index, (track, plugin_path, messages) in enumerate(plans):
+        warnings: list[str] = []
+        part = f"track-{index}"
+        if (track.state_host or "").strip().lower() == "thedaw":
+            # Our own host wrote this state, so our own host renders it: a VST3 state blob
+            # does not survive the trip to pedalboard for every plugin (see /process-file).
+            wav, frames = _render_instrument_with_thedaw_host(
+                track, plugin_path, messages, req.sample_rate, req.channels, warnings
+            )
+            report.append(
+                {
+                    "track_id": track.track_id,
+                    "part": part,
+                    "frames": frames,
+                    "sample_rate": int(req.sample_rate),
+                    "warnings": warnings,
+                }
+            )
+            parts.append((part, "audio/wav", f"{part}.wav", wav))
+            continue
+        try:
+            rendered = render_instrument(
+                plugin_path,
+                messages,
+                track.duration,
+                req.sample_rate,
+                track.params or None,
+                track.raw_state or None,
+                warnings,
+                req.channels,
+            )
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"Track {track.track_id}: {e}")
+        except PluginProcessError as e:
+            raise HTTPException(
+                status_code=e.status_code, detail=f"Track {track.track_id}: {e}"
+            )
+        except Exception as e:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Track {track.track_id}: the instrument failed to render: {e}",
+            )
+        buf = io.BytesIO()
+        # save_audio takes (channels, frames); rendered is (frames, channels).
+        save_audio(
+            buf,
+            np.asarray(rendered).T,
+            req.sample_rate,
+            format="wav",
+            subtype="FLOAT",
+        )
+        report.append(
+            {
+                "track_id": track.track_id,
+                "part": part,
+                "frames": int(rendered.shape[0]),
+                "sample_rate": int(req.sample_rate),
+                "warnings": warnings,
+            }
+        )
+        parts.append((part, "audio/wav", f"{part}.wav", buf.getvalue()))
+
+    report_body = json.dumps({"tracks": report}, ensure_ascii=True).encode("utf-8")
+    body, content_type = _multipart(
+        [("report", "application/json", None, report_body), *parts]
+    )
+    return Response(content=body, media_type=content_type)
 
 
 @router.post("/open-editor")
@@ -978,11 +1471,12 @@ def open_editor(req: EditorRequest, request: Request):
     at process time.
 
     A LAN caller must not be able to pop a native plugin GUI open on this
-    machine's desktop — ``require_loopback_or_launch_token``, not the local
-    ``_require_loopback``, because the desktop shell (not only this machine's
-    browser tab) legitimately opens editors too.
+    machine's desktop, paired or not (``_require_this_machine_for_editor``:
+    loopback or the launch token, not the local ``_require_loopback``,
+    because the desktop shell, not only this machine's browser tab,
+    legitimately opens editors too).
     """
-    require_loopback_or_launch_token(request)
+    _require_this_machine_for_editor(request)
     resolved = _validated_plugin_path(req.plugin_path)
     if not resolved.exists():
         raise HTTPException(
@@ -1101,7 +1595,7 @@ def editor_rect(req: EditorRectRequest, request: Request):
     the (session-scoped) plugin_path for -- but that is not a reason to leave
     it reachable from the LAN.
     """
-    require_loopback_or_launch_token(request)
+    _require_this_machine_for_editor(request)
     plugin_path = _canonical_plugin_key(req.plugin_path)
     rect_file = _rect_path(plugin_path)
     if not rect_file.parent.exists():
@@ -1133,7 +1627,7 @@ def editor_size(plugin_path: str, request: Request):
     Gated: a LAN caller who guesses a plugin path can otherwise poll another
     session's editor state.
     """
-    require_loopback_or_launch_token(request)
+    _require_this_machine_for_editor(request)
     plugin_path = _canonical_plugin_key(plugin_path)
     size_file = _size_path(plugin_path)
     if not size_file.is_file():
@@ -1161,7 +1655,7 @@ def editor_result(plugin_path: str, request: Request):
     not be able to read that state back or force a live session's tracking
     entry into an error.
     """
-    require_loopback_or_launch_token(request)
+    _require_this_machine_for_editor(request)
     plugin_path = _canonical_plugin_key(plugin_path)
     out = _preset_path(plugin_path)
     if not out.is_file():
@@ -1241,39 +1735,46 @@ def _editor_failure_detail(preset_out: Path) -> str:
 def get_params(instance_id: str, request: Request):
     """Read all current parameter values on a loaded plugin.
 
-    Gated: matches the write half of this pair (``PUT /param``) -- a LAN
-    caller must not be able to read a loaded plugin's live parameter state.
+    Gated: matches the write half of this pair (``PUT /param``) -- an
+    unknown LAN caller must not be able to read a loaded plugin's live
+    parameter state. A paired device passes, as on ``/load``.
     """
-    require_loopback_or_launch_token(request)
+    require_loopback_launch_or_pairing_token(request)
     try:
         inst = get_instance(instance_id)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=e.args[0])
-    return {"instance_id": instance_id, "parameters": inst.parameters}
+    try:
+        parameters = inst.parameters
+    except PluginProcessError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    return {"instance_id": instance_id, "parameters": parameters}
 
 
 @router.put("/param/{instance_id}")
 def set_param(instance_id: str, req: SetParamRequest, request: Request):
     """Set a single parameter value on a loaded plugin.
 
-    Gated: this mutates a loaded plugin's live parameter state; a LAN caller
-    must not be able to change what the user's own mix is doing.
+    Gated: this mutates a loaded plugin's live parameter state; an unknown
+    LAN caller must not be able to change what the user's own mix is doing.
+    A paired device passes, as on ``/load``.
     """
-    require_loopback_or_launch_token(request)
+    require_loopback_launch_or_pairing_token(request)
     try:
         inst = get_instance(instance_id)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=e.args[0])
     try:
         inst.set_parameter(req.name, req.value)
+        # Echo what the plugin actually holds now: it may quantize or clamp.
+        held = inst.parameters
     except KeyError as e:
         raise HTTPException(status_code=404, detail=e.args[0])
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    # Echo what the plugin actually holds now: it may quantize or clamp.
-    applied = inst.parameters.get(req.name) or inst.parameters.get(
-        param_key(req.name), {}
-    )
+    except PluginProcessError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    applied = held.get(req.name) or held.get(param_key(req.name), {})
     return {
         "instance_id": instance_id,
         "name": req.name,
@@ -1287,11 +1788,11 @@ def set_param(instance_id: str, req: SetParamRequest, request: Request):
 def unload_vst(instance_id: str, request: Request):
     """Unload a plugin instance.
 
-    Gated: this destroys server-side state; a LAN caller must not be able to
-    unload instances out from under the session the desktop UI still
-    believes exist.
+    Gated: this destroys server-side state; an unknown LAN caller must not be
+    able to unload instances out from under the session the desktop UI still
+    believes exist. A paired device passes, as on ``/load``.
     """
-    require_loopback_or_launch_token(request)
+    require_loopback_launch_or_pairing_token(request)
     try:
         unload_plugin(instance_id)
     except KeyError as e:

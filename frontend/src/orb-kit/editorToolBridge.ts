@@ -38,8 +38,9 @@
  */
 import { computePeaks, useEditorStore } from '../state/editorStore';
 import type { AudioClip } from '../state/editorStore';
+import { clipWithAudio } from '../state/midiRenderQueue';
 import type { ToolResult } from '../state/editorTools';
-import { stepToSec } from '../lib/clipNotes';
+import { stepClock } from '../lib/rollTempo';
 import { logInfo } from '../state/logStore';
 
 const BASE = '/api/editor-tools';
@@ -172,7 +173,9 @@ async function postClip(
   deps: BridgeDeps,
 ): Promise<Response> {
   const form = new FormData();
-  form.append('file', clip.audioBlob, uploadNameFor(clip));
+  // A MIDI clip with no render is rendered first (state/midiRenderQueue).
+  const blob = clip.audioBlob ?? (await clipWithAudio(clip.id)).audioBlob;
+  form.append('file', blob as Blob, uploadNameFor(clip));
   for (const [key, value] of Object.entries(fields)) {
     if (value !== undefined) form.append(key, value);
   }
@@ -325,12 +328,14 @@ export async function compareTiming(args: CompareTimingArgs, deps: BridgeDeps = 
   const maxMatchSec = numArg(args.max_match_sec) ?? DEFAULT_MAX_MATCH_SEC;
   if (maxMatchSec < 0) return fail('compare_timing: max_match_sec must not be negative');
 
-  const midiBpm = midi.sourceBpm ?? store().bpm;
+  // The MIDI clip's clock, through its tempo map when it has one, so a
+  // ritardando or an Adagio-into-Allegro times its notes as EDIT plays them.
+  const midiClock = stepClock(midi.sourceBpm ?? store().bpm, midi.sourceTempoMap);
   const midiOffset = midi.offsetIntoSource ?? 0;
   const audioOffset = audio.offsetIntoSource ?? 0;
   // Note start -> timeline seconds -> the audio clip's own source seconds.
   const toAudioSource = (step: number): number =>
-    stepToSec(step, midiBpm) - midiOffset + midi.startSec - audio.startSec + audioOffset;
+    midiClock.at(step) - midiOffset + midi.startSec - audio.startSec + audioOffset;
 
   const windowStart = audioOffset;
   const windowEnd = audioOffset + audio.durationSec;
@@ -637,7 +642,9 @@ export async function getWaveformPeaks(args: WaveformPeaksArgs, deps: BridgeDeps
   } else {
     const compute = deps.computePeaksImpl ?? computePeaks;
     try {
-      const out = await compute(clip.audioBlob, buckets);
+      // A MIDI clip with no render is rendered first (state/midiRenderQueue).
+      const blob = clip.audioBlob ?? (await clipWithAudio(clip.id)).audioBlob;
+      const out = await compute(blob as Blob, buckets);
       peaks = out.peaks;
       duration = out.duration;
     } catch (e) {

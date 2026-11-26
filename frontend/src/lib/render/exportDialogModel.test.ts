@@ -55,6 +55,11 @@ async function main(): Promise<void> {
       defaultExportState({ projectEndSec: 90, selectionSec: { startSec: 2, endSec: 8 } }).selectionSec,
       { startSec: 2, endSec: 8 },
     );
+    // A clip's menu opens the dialog on the selected clips.
+    assert.deepEqual(
+      defaultExportState({ projectEndSec: 90, what: { kind: 'clips', clipIds: ['c1', 'c2'] } }).what,
+      { kind: 'clips', clipIds: ['c1', 'c2'] },
+    );
   }
 
   /* ── mix builds one master request with the full fidelity flags ─────────── */
@@ -90,6 +95,18 @@ async function main(): Promise<void> {
     assert.equal(plan.items.length, 2, 'one item per track id');
     assert.deepEqual(plan.items.map((i) => i.trackId), ['t1', 't2']);
     assert.deepEqual(plan.items.map((i) => i.label), ['my session — t1.wav', 'my session — t2.wav']);
+    const names = new Map([['t1', 'Drums'], ['t2', 'Bass']]);
+    assert.deepEqual(
+      buildRenderRequest(baseState({ what: { kind: 'stems', trackIds: ['t1', 't2'] } }), names).items.map((i) => i.label),
+      ['my session — Drums.wav', 'my session — Bass.wav'],
+      'with the track names known, each stem is named after its track',
+    );
+    const twins = new Map([['t1', 'Vox'], ['t2', 'Vox'], ['t3', 'Keys: L/R']]);
+    assert.deepEqual(
+      buildRenderRequest(baseState({ what: { kind: 'stems', trackIds: ['t1', 't2', 't3'] } }), twins).items.map((i) => i.label),
+      ['my session — Vox (1).wav', 'my session — Vox (2).wav', 'my session — Keys_ L_R.wav'],
+      'two tracks with one name get two files, and a name keeps no character a file name cannot hold',
+    );
     for (const item of plan.items) {
       assert.equal(item.kind, 'stem');
       assert.deepEqual(
@@ -120,13 +137,13 @@ async function main(): Promise<void> {
       {
         scope: { kind: 'selection', clipIds: ['c1', 'c2'] },
         sampleRate: BOUNCE_SAMPLE_RATE,
-        includeFx: false,
-        includeAutomation: false,
+        includeFx: true,
+        includeAutomation: true,
         includeTrackMix: true,
         float32: false,
         tailSec: 0,
       },
-      'mirrors selectionRequest: no inserts, no automation, but the track mix applies',
+      'mirrors selectionRequest: the clips as they play, inserts, automation and the track mix',
     );
     assert.equal(item.label, 'my session.wav');
   }
@@ -195,13 +212,35 @@ async function main(): Promise<void> {
     assert.equal(buildRenderRequest(baseState({ format: 'wav32' })).items[0].request.float32, true);
     assert.equal(buildRenderRequest(baseState({ format: 'wav16' })).items[0].request.float32, false);
 
-    assert.equal(EXPORT_FORMATS.length, 2, 'exactly two formats — encodeBounce is the whole encoder');
-    assert.deepEqual(EXPORT_FORMATS.map((f) => f.id), ['wav16', 'wav32']);
+    // Two audio formats (encodeBounce is the whole audio encoder) and MIDI, which renders nothing.
+    assert.equal(EXPORT_FORMATS.length, 3, 'the two WAVs encodeBounce writes, and MIDI');
+    assert.deepEqual(EXPORT_FORMATS.map((f) => f.id), ['wav16', 'wav32', 'midi']);
+    assert.deepEqual(EXPORT_FORMATS.filter((f) => f.kind === 'audio').map((f) => f.id), ['wav16', 'wav32']);
     assert.equal(formatOf('wav16').label, 'WAV · 16-bit PCM');
     assert.equal(formatOf('wav32').label, 'WAV · 32-bit float');
     assert.equal(formatOf('wav16').float32, false);
     assert.equal(formatOf('wav32').float32, true);
+    assert.equal(formatOf('midi').kind, 'midi');
+    assert.equal(formatOf('midi').ext, 'mid');
     assert.equal(SAMPLE_RATE_LABEL, '44.1 kHz · stereo (fixed)');
+    // An audio plan has no MIDI file.
+    assert.deepEqual(buildRenderRequest(baseState({ format: 'wav16' })).midiItems, []);
+  }
+
+  /* ── MIDI: one file of the notes, whatever WHAT picks, over the range ────── */
+  {
+    const mix = buildRenderRequest(baseState({ format: 'midi', name: 'symphony' }));
+    assert.deepEqual(mix.items, [], 'MIDI renders nothing');
+    assert.deepEqual(mix.midiItems, [{ label: 'symphony.mid', scope: { kind: 'all' }, rangeSec: null }]);
+    const stems = buildRenderRequest(baseState({ format: 'midi', name: 'winds.midi', what: { kind: 'stems', trackIds: ['fl', 'ob'] } }));
+    assert.deepEqual(stems.midiItems, [{ label: 'winds.midi', scope: { kind: 'tracks', trackIds: ['fl', 'ob'] }, rangeSec: null }], 'one file with the picked tracks; .midi is not doubled');
+    const clips = buildRenderRequest(
+      baseState({ format: 'midi', name: 'bars', what: { kind: 'clips', clipIds: ['c9'] }, rangeMode: 'custom', customSec: { startSec: 4, endSec: 12 } }),
+    );
+    assert.deepEqual(clips.midiItems, [{ label: 'bars.mid', scope: { kind: 'clips', clipIds: ['c9'] }, rangeSec: { startSec: 4, endSec: 12 } }]);
+    const empty = buildRenderRequest(baseState({ format: 'midi', rangeMode: 'custom', customSec: { startSec: 5, endSec: 5 } }));
+    assert.equal(empty.rangeError, 'The chosen range is empty — set an end after the start.');
+    assert.equal(empty.midiItems[0].rangeSec, null, 'an empty range reaches no file');
   }
 
   /* ── tailSec is clamped to MAX_TAIL_SEC ───────────────────────────────────── */
